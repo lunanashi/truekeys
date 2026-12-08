@@ -83,6 +83,8 @@ pub const LEVEL: f32 = f32::INFINITY;
 pub struct Target {
     pub what: What,
     pub tap: bool,
+    /// `repeat:` / `repeat(on-off):`: pulses on for `on` ms, off for `off` ms while held.
+    pub repeat: bool,
     /// `tap(from-to):` ms after the press; (0, 0) = `tap:` (from the press for tap_ms).
     pub window: (u32, u32),
     /// `toggle:`: one press turns it on, the next off (off too when the player's state changes).
@@ -347,8 +349,8 @@ pub fn is_mouse_button(code: u16) -> bool {
 
 fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Target>) -> Result<(), String> {
     if let Some(w) = word.strip_prefix("toggle:") {
-        if w.starts_with("tap") || w.starts_with("toggle:") {
-            return Err(alloc::format!("toggle: and tap: don't combine ({word})"));
+        if w.starts_with("tap") || w.starts_with("repeat") || w.starts_with("toggle:") {
+            return Err(alloc::format!("toggle: and tap:/repeat: don't combine ({word})"));
         }
         let start = out.len();
         parse_target(w, groups, out)?;
@@ -360,7 +362,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
     if let Some(step) = word.strip_prefix("level:") {
         let d = step.trim_start_matches('+').parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0 && d.abs() <= 1.0);
         let d = d.ok_or_else(|| alloc::format!("bad level step in {word} (level:+0.05 or level:-0.05)"))?;
-        out.push(Target { what: What::Level(d), tap: false, window: (0, 0), toggle: false });
+        out.push(Target { what: What::Level(d), tap: false, repeat: false, window: (0, 0), toggle: false });
         return Ok(());
     }
     if let Some(w) = word.strip_prefix("weapon:") {
@@ -372,18 +374,18 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
                 _ => return Err(alloc::format!("bad weapon target {word} (weapon:1 to weapon:9, weapon:next, weapon:prev)")),
             },
         };
-        out.push(Target { what: What::Weapon(op), tap: false, window: (0, 0), toggle: false });
+        out.push(Target { what: What::Weapon(op), tap: false, repeat: false, window: (0, 0), toggle: false });
         return Ok(());
     }
     if let Some(name) = word.strip_prefix("layer:") {
         if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
             return Err(alloc::format!("bad layer name in {word}"));
         }
-        out.push(Target { what: What::Layer(name.to_ascii_lowercase()), tap: false, window: (0, 0), toggle: false });
+        out.push(Target { what: What::Layer(name.to_ascii_lowercase()), tap: false, repeat: false, window: (0, 0), toggle: false });
         return Ok(());
     }
-    let (tap, window, word) = if let Some(w) = word.strip_prefix("tap:") {
-        (true, (0, 0), w)
+    let (tap, repeat, window, word) = if let Some(w) = word.strip_prefix("tap:") {
+        (true, false, (0, 0), w)
     } else if let Some((times, w)) = word.strip_prefix("tap(").and_then(|r| r.split_once("):")) {
         let bad = || alloc::format!("bad tap times in {word} (tap(from-to): in ms, from < to)");
         let (from, to) = times.split_once('-').ok_or_else(bad)?;
@@ -391,9 +393,19 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
         if from >= to {
             return Err(bad());
         }
-        (true, (from, to), w)
+        (true, false, (from, to), w)
+    } else if let Some(w) = word.strip_prefix("repeat:") {
+        (false, true, (0, 0), w)
+    } else if let Some((times, w)) = word.strip_prefix("repeat(").and_then(|r| r.split_once("):")) {
+        let bad = || alloc::format!("bad repeat times in {word} (repeat(on-off): in ms, > 0)");
+        let (on, off) = times.split_once('-').ok_or_else(bad)?;
+        let (on, off) = (on.trim().parse::<u32>().map_err(|_| bad())?, off.trim().parse::<u32>().map_err(|_| bad())?);
+        if on == 0 || off == 0 {
+            return Err(bad());
+        }
+        (false, true, (on, off), w)
     } else {
-        (false, (0, 0), word)
+        (false, false, (0, 0), word)
     };
     if let Some(g) = word.strip_prefix('@') {
         let list = groups
@@ -401,13 +413,19 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .find(|(n, _)| n.eq_ignore_ascii_case(g))
             .ok_or_else(|| alloc::format!("unknown group @{g}"))?;
         for t in &list.1 {
-            out.push(Target { what: t.what.clone(), tap: tap || t.tap, window: if tap { window } else { t.window }, toggle: t.toggle });
+            out.push(Target {
+                what: t.what.clone(),
+                tap: tap || t.tap,
+                repeat: repeat || t.repeat,
+                window: if tap || repeat { window } else { t.window },
+                toggle: t.toggle,
+            });
         }
         return Ok(());
     }
     if let Some(kname) = word.strip_prefix("key:") {
         let code = key_code(kname).ok_or_else(|| alloc::format!("unknown key {kname}"))?;
-        out.push(Target { what: What::Key(code), tap, window, toggle: false });
+        out.push(Target { what: What::Key(code), tap, repeat, window, toggle: false });
         return Ok(());
     }
     if let Some(p) = word.strip_prefix("pad:") {
@@ -415,7 +433,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(p))
             .ok_or_else(|| alloc::format!("unknown pad input {p}"))?;
-        out.push(Target { what: What::Pad(pad.1), tap, window, toggle: false });
+        out.push(Target { what: What::Pad(pad.1), tap, repeat, window, toggle: false });
         return Ok(());
     }
     let (name, value) = match word.split_once('*') {
@@ -427,7 +445,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(alloc::format!("bad action name {word}"));
     }
-    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap, window, toggle: false });
+    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap, repeat, window, toggle: false });
     Ok(())
 }
 
@@ -980,6 +998,36 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         for state in ["foot", "car", "motorbike", "bicycle", "boat", "heli", "plane", "passenger", "menu"] {
             assert!(!c.chain(state, false).is_empty(), "{state}");
         }
+    }
+    
+    #[test]
+    fn dpad_holds_have_both_halves() {
+        // N (PHONE) also presses Up (the D-pad up's hold: Waypoint app); Down (the D-pad down's
+        // hold: nearby locations) also presses Z (SELECT_RADAR_MODE), on foot and in a car.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        for state in ["foot", "car"] {
+            let chain = c.chain(state, false);
+            let n = c.lookup(&chain, key_code("N").unwrap()).expect("N");
+            assert!(n.iter().any(|t| matches!(t.what, What::Key(0x26))), "{state}: N -> key:Up");
+            let down = c.lookup(&chain, key_code("Down").unwrap()).expect("Down");
+            assert!(down.iter().any(|t| matches!(t.what, What::Key(k) if Some(k) == key_code("Z"))), "{state}: Down -> key:Z");
+        }
+        // Flying keeps the arrows as pitch / roll.
+        let heli = c.chain("heli", false);
+        assert!(!c.lookup(&heli, key_code("Down").unwrap()).unwrap().iter().any(|t| matches!(t.what, What::Key(_))));
+    }
+
+    #[test]
+    fn r_also_melees_on_foot() {
+        // Doors: left click's ATTACK stops the kick, so R sends the melee actions too (on foot and
+        // aiming, which falls through to [foot]); vehicles keep R as it was.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let r = key_code("R").unwrap();
+        for aim in [false, true] {
+            let t = c.lookup(&c.chain("foot", aim), r).expect("R on foot");
+            assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, _) if n == "MELEE_ATTACK_HOLD_ON")));
+        }
+        assert!(c.lookup(&c.chain("car", false), r).is_none());
     }
 
     #[test]

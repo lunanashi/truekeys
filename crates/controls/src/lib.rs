@@ -1601,6 +1601,7 @@ mod game {
         // Keys the mod presses in the game's input queue this tick.
         let mut virt: Vec<u16> = Vec::new();
         let mut weapon_ops: Vec<config::WeaponOp> = Vec::new();
+        let mut repeat_off: Vec<usize> = Vec::new();
         if enabled {
             for &code in &held {
                 let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
@@ -1622,6 +1623,20 @@ mod game {
                 for t in targets {
                     if t.toggle {
                         continue;
+                    }
+                    if t.repeat {
+                        let (on_ms, off_ms) = match t.window {
+                            (0, 0) => (k.cfg.tap_ms, k.cfg.tap_ms),
+                            (on, off) => (u64::from(on), u64::from(off)),
+                        };
+                        let period = (on_ms + off_ms).max(1);
+                        let start = k.presses.get(&code).map_or(now, |p| p.at);
+                        if now.saturating_sub(start) % period >= on_ms {
+                            if let What::Action(_, Some(id), _) = &t.what {
+                                repeat_off.push(*id);
+                            }
+                            continue;
+                        }
                     }
                     let (on, off) = match t.window {
                         (0, 0) => (now, now + k.cfg.tap_ms),
@@ -1645,6 +1660,9 @@ mod game {
             }
         }
         if enabled {
+            for id in repeat_off {
+                values.remove(&id);
+            }
             for (_, ts) in &k.toggled {
                 for t in ts {
                     match &t.what {
