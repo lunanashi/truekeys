@@ -5,6 +5,17 @@ mod core;
 mod ini;
 mod payload {
     include!(concat!(env!("OUT_DIR"), "/payload.rs"));
+
+    /// The stand-in DLL, inflated on first use (build.rs stores it deflated).
+    pub fn standin() -> &'static [u8] {
+        static DLL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        DLL.get_or_init(|| {
+            let dll = miniz_oxide::inflate::decompress_to_vec_with_limit(STANDIN_DEFLATED, STANDIN_LEN)
+                .expect("the embedded stand-in DLL is damaged");
+            assert_eq!(dll.len(), STANDIN_LEN, "the embedded stand-in DLL is damaged");
+            dll
+        })
+    }
 }
 
 use std::path::{Path, PathBuf};

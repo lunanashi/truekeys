@@ -260,10 +260,18 @@ pub fn make_bypass(base: usize) -> Result<bool, &'static str> {
     if alloc == 0 {
         return Err("no VirtualAlloc");
     }
-    // SAFETY: VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); the page is
+    // SAFETY: VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), written, then made
+    // execute-read (no page stays writable and executable; anti-virus scanners flag that). Without
+    // VirtualProtect, or if it refuses, the page is made as before: execute-read-write. The page is
     // ours and never freed (a camera may be inside it).
     unsafe {
-        let p = core::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32) -> usize>(alloc)(0, 4096, 0x3000, 0x40);
+        let valloc = core::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32) -> usize>(alloc);
+        let vp = host::win::VIRTUAL_PROTECT.get();
+        let mut p = if vp != 0 { valloc(0, 4096, 0x3000, 0x04) } else { 0 };
+        let mut sealed = p != 0;
+        if p == 0 {
+            p = valloc(0, 4096, 0x3000, 0x40);
+        }
         if p == 0 {
             return Err("VirtualAlloc failed");
         }
@@ -272,6 +280,21 @@ pub fn make_bypass(base: usize) -> Result<bool, &'static str> {
         let jmp = code.add(LOOK_HEAD.len());
         core::ptr::copy_nonoverlapping([0xFFu8, 0x25, 0, 0, 0, 0].as_ptr(), jmp, 6);
         (jmp.add(6) as *mut u64).write_unaligned((entry + LOOK_HEAD.len()) as u64);
+        if sealed {
+            let protect: extern "system" fn(usize, usize, u32, *mut u32) -> i32 = core::mem::transmute(vp);
+            let mut old = 0u32;
+            // PAGE_EXECUTE_READ; else PAGE_EXECUTE_READWRITE, as the page used to be.
+            sealed = protect(p, 4096, 0x20, &mut old) != 0 || protect(p, 4096, 0x40, &mut old) != 0;
+            if !sealed {
+                return Err("VirtualProtect refused the bypass page");
+            }
+        }
+        let (fic, gcp) = (host::win::FLUSH_INSTRUCTION_CACHE.get(), host::win::GET_CURRENT_PROCESS.get());
+        if fic != 0 && gcp != 0 {
+            let process: extern "system" fn() -> usize = core::mem::transmute(gcp);
+            let flush: extern "system" fn(usize, usize, usize) -> i32 = core::mem::transmute(fic);
+            flush(process(), p, LOOK_HEAD.len() + 14);
+        }
         BYPASS.store(p, Ordering::Release);
     }
     Ok(hooked)

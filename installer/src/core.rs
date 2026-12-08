@@ -87,7 +87,7 @@ fn loader_kind(path: &Path) -> std::io::Result<Loader> {
     }
     let bytes = fs::read(path)?;
     if bytes.windows(MARK.len()).any(|w| w == MARK) {
-        return Ok(Loader::Truekeys { current: bytes == payload::STANDIN });
+        return Ok(Loader::Truekeys { current: bytes == payload::standin() });
     }
     Ok(if hex(&Sha256::digest(&bytes)) == LOADER_SHA256 { Loader::Original } else { Loader::Unknown })
 }
@@ -168,7 +168,7 @@ pub fn install(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    write_file(&loader, payload::STANDIN).map_err(|e| err("writing truekeys", e))?;
+    write_file(&loader, payload::standin()).map_err(|e| err("writing truekeys", e))?;
     log.push(format!(
         "{} truekeys ({LOADER})",
         match st.loader {
@@ -271,6 +271,15 @@ mod tests {
     }
 
     #[test]
+    fn standin_inflates_to_the_built_dll() {
+        let dll = payload::standin();
+        assert_eq!(&dll[..2], b"MZ");
+        assert!(dll.windows(MARK.len()).any(|w| w == MARK));
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll");
+        assert_eq!(dll, fs::read(built).unwrap().as_slice());
+    }
+
+    #[test]
     fn no_game_no_install() {
         let d = folder("nogame");
         fs::write(d.join("other.exe"), b"not the game").unwrap();
@@ -284,9 +293,9 @@ mod tests {
     fn loader_kinds() {
         let d = folder("kinds");
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Missing);
-        fs::write(d.join(LOADER), payload::STANDIN).unwrap();
+        fs::write(d.join(LOADER), payload::standin()).unwrap();
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: true });
-        let mut old = payload::STANDIN.to_vec();
+        let mut old = payload::standin().to_vec();
         old.push(0);
         fs::write(d.join(LOADER), &old).unwrap();
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: false });
@@ -298,7 +307,7 @@ mod tests {
     #[test]
     fn uninstall_puts_the_original_back_and_keeps_the_ini() {
         let d = folder("uninstall");
-        fs::write(d.join(LOADER), payload::STANDIN).unwrap();
+        fs::write(d.join(LOADER), payload::standin()).unwrap();
         fs::write(d.join(LIBRARY), b"icons").unwrap();
         fs::write(d.join(INI), "[foot]\nW = JUMP\n").unwrap();
         fs::write(d.join("game_truekeys.exe"), b"old patched copy").unwrap();

@@ -1,7 +1,7 @@
 [package]
 name = "truekeys-installer"
 description = "Installs truekeys into a game folder: a small window, one button."
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -18,6 +18,13 @@ path = "src/main.rs"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.15.3"
 sha2 = "0.10.8"
+# The stand-in DLL is stored deflated (build.rs), so the exe carries no plain PE image inside it.
+miniz_oxide = "0.8.9"
+
+[build-dependencies]
+miniz_oxide = "0.8.9"
+# Windows resources: icon, manifest, version information (res/).
+embed-resource = "3.0.12"
 
 [profile.release]
 opt-level = "s"

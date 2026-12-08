@@ -39,6 +39,14 @@ What it does in the game folder:
 
 Without a window: `truekeys-installer --install <game folder>` (also `--uninstall`, `--status`).
 
+### Antivirus warnings
+
+The installer isn't code-signed yet, and a plug-in that stands in for a game DLL, patches the game's
+code and reads the keyboard looks a lot like malware to automatic scanners, so a few engines may
+flag it (generic names such as `W32.Malware.…` or `Wacatac…!ml`). Each release lists the files'
+SHA-256 so you can check yours against it on [VirusTotal](https://www.virustotal.com). Everything is
+built from the source in this repository ([Build](#build)); you can build it yourself.
+
 ## What it is
 
 Each key sends the game's **own control actions** for the player's current state (on foot, in
