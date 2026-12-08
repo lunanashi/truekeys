@@ -709,6 +709,25 @@ mod game {
         }
     }
 
+    /// Hidden mappings (not in the action table) that belong with one action, by binding id
+    /// (0x20000 + the control's index, as the F7 dump's `ctl`): they go to that action's native
+    /// key instead of the arrow their D-pad source would give them.
+    /// * 0x20103: INPUT_PHONE_CAMERA, not in the action table: a timed (`steps`) mapping on the
+    ///   D-pad up, in the input context that holds the D-pad's long presses (with
+    ///   SELECT_RADAR_MODE's). Held, it opens the Waink app; on PHONE's key, one key does the tap
+    ///   (PHONE) and the hold, as the pad's button does.
+    /// * 0x2021E: PHONE's own mapping in another input context.
+    /// * 0x20234, 0x2013A, 0x200A1: the radar's (the D-pad down) SELECT_RADAR_MODE (timed: held
+    ///   shows nearby locations), MAINTAIN_RADAR_MODE and REVEAL_HUD (a tap shows the minimap) in
+    ///   other input contexts.
+    const HIDDEN_BY_BINDING: [(u32, &str); 5] = [
+        (0x20103, "PHONE"),
+        (0x2021E, "PHONE"),
+        (0x20234, "SELECT_RADAR_MODE"),
+        (0x2013A, "MAINTAIN_RADAR_MODE"),
+        (0x200A1, "REVEAL_HUD"),
+    ];
+
     /// Slow jobs, a few times a second: bindings file, field of view, log.
     /// The slow work (settings reload, caught mappings, scans, reports), a few times a second.
     /// `fov`: the gameplay camera's field of view (0 = unknown).
@@ -763,7 +782,13 @@ mod game {
                         let only_up = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3000);
                         let only_down = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3002);
                         let only_right = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3001);
-                        let (tag, key) = if only_lb {
+                        // A hidden mapping known by its binding goes to the native key of the
+                        // action it belongs with (when that action has one), before the
+                        // by-source rules below.
+                        let by_binding = HIDDEN_BY_BINDING.iter().find(|&&(b, _)| b == binding).and_then(|&(_, a)| key_of(a));
+                        let (tag, key) = if by_binding.is_some() {
+                            ("DPADMAP", by_binding)
+                        } else if only_lb {
                             ("WHEELMAP", wheel_key)
                         } else if focus {
                             ("FOCUSMAP", focus_key)

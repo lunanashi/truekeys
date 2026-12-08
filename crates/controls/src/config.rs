@@ -1031,6 +1031,41 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
+    fn dpad_holds_have_both_halves() {
+        // The phone and the radar: tap and hold on one key each, natively (the holds' hidden
+        // mappings follow these actions' keys in the plug-in); neither key presses an arrow, and
+        // the arrows don't press them.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let (n, z) = (key_code("N").unwrap(), key_code("Z").unwrap());
+        let on = |a: &str, k: u16| c.keybind.iter().any(|(n, kk)| n == a && *kk == k);
+        assert!(on("PHONE", n), "PHONE on N");
+        assert!(["SELECT_RADAR_MODE", "MAINTAIN_RADAR_MODE", "REVEAL_HUD"].iter().all(|a| on(a, z)), "radar on Z");
+        for state in ["foot", "car"] {
+            let chain = c.chain(state, false);
+            for k in ["N", "Z", "Up", "Down"] {
+                let presses = c.lookup(&chain, key_code(k).unwrap()).is_some_and(|t| t.iter().any(|t| matches!(t.what, What::Key(_))));
+                assert!(!presses, "{state}: {k} presses no other key");
+            }
+        }
+        // Flying keeps the arrows as pitch / roll.
+        let heli = c.chain("heli", false);
+        assert!(!c.lookup(&heli, key_code("Down").unwrap()).unwrap().iter().any(|t| matches!(t.what, What::Key(_))));
+    }
+
+    #[test]
+    fn r_also_melees_on_foot() {
+        // Doors: left click's ATTACK stops the kick, so R sends the melee actions too (on foot and
+        // aiming, which falls through to [foot]); vehicles keep R as it was.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let r = key_code("R").unwrap();
+        for aim in [false, true] {
+            let t = c.lookup(&c.chain("foot", aim), r).expect("R on foot");
+            assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, _) if n == "MELEE_ATTACK_HOLD_ON")));
+        }
+        assert!(c.lookup(&c.chain("car", false), r).is_none());
+    }
+
+    #[test]
     fn mouse_settings_parse() {
         let text = "# top\n[mouse]\n# how fast\nsensitivity = 1.0\ncamera = look\n\n[foot]\nW = JUMP\n";
         let (c, notes) = Config::parse(text);
