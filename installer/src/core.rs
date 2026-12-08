@@ -8,11 +8,9 @@
 //! does its work as before (the stand-in passes every call on to it).
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
+use crate::hash;
 use crate::ini;
 use crate::payload;
 
@@ -28,21 +26,7 @@ pub const INI: &str = "truekeys.ini";
 const MARK: &[u8] = b"truekeys_dll_main";
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = fs::File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex(&h.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hash::file(path)
 }
 
 /// The FidelityFX loader slot in a folder.
@@ -87,9 +71,9 @@ fn loader_kind(path: &Path) -> std::io::Result<Loader> {
     }
     let bytes = fs::read(path)?;
     if bytes.windows(MARK.len()).any(|w| w == MARK) {
-        return Ok(Loader::Truekeys { current: bytes == payload::standin() });
+        return Ok(Loader::Truekeys { current: bytes.len() == payload::STANDIN_LEN && hash::bytes(&bytes)? == payload::STANDIN_SHA256 });
     }
-    Ok(if hex(&Sha256::digest(&bytes)) == LOADER_SHA256 { Loader::Original } else { Loader::Unknown })
+    Ok(if hash::bytes(&bytes)? == LOADER_SHA256 { Loader::Original } else { Loader::Unknown })
 }
 
 /// Looks at `dir`: the game exe (by hash), the loader slot, what an older truekeys left.
@@ -147,6 +131,8 @@ pub fn install(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
     let Some(game) = &st.game else {
         return Err("no supported game exe in this folder (truekeys supports one build; see the README)".into());
     };
+    // Before anything in the folder changes: the DLL to put in (on Windows, the file beside the installer).
+    let standin = payload::standin()?;
     log.push(format!("game: {} (supported build)", file_name(game)));
     let loader = dir.join(LOADER);
     let original = dir.join(LOADER_ORIGINAL);
@@ -168,7 +154,7 @@ pub fn install(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    write_file(&loader, payload::standin()).map_err(|e| err("writing truekeys", e))?;
+    write_file(&loader, standin).map_err(|e| err("writing truekeys", e))?;
     log.push(format!(
         "{} truekeys ({LOADER})",
         match st.loader {
@@ -272,7 +258,7 @@ mod tests {
 
     #[test]
     fn standin_inflates_to_the_built_dll() {
-        let dll = payload::standin();
+        let dll = payload::standin().unwrap();
         assert_eq!(&dll[..2], b"MZ");
         assert!(dll.windows(MARK.len()).any(|w| w == MARK));
         let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/standin/x86_64-pc-windows-msvc/release/truekeys_runtime.dll");
@@ -293,9 +279,9 @@ mod tests {
     fn loader_kinds() {
         let d = folder("kinds");
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Missing);
-        fs::write(d.join(LOADER), payload::standin()).unwrap();
+        fs::write(d.join(LOADER), payload::standin().unwrap()).unwrap();
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: true });
-        let mut old = payload::standin().to_vec();
+        let mut old = payload::standin().unwrap().to_vec();
         old.push(0);
         fs::write(d.join(LOADER), &old).unwrap();
         assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: false });
@@ -307,7 +293,7 @@ mod tests {
     #[test]
     fn uninstall_puts_the_original_back_and_keeps_the_ini() {
         let d = folder("uninstall");
-        fs::write(d.join(LOADER), payload::standin()).unwrap();
+        fs::write(d.join(LOADER), payload::standin().unwrap()).unwrap();
         fs::write(d.join(LIBRARY), b"icons").unwrap();
         fs::write(d.join(INI), "[foot]\nW = JUMP\n").unwrap();
         fs::write(d.join("game_truekeys.exe"), b"old patched copy").unwrap();

@@ -1,22 +1,13 @@
-//! truekeys installer: pick the game folder, press Install. Windows and Linux, one file.
+//! truekeys installer: pick the game folder, press Install. Windows (with truekeys.dll beside it,
+//! from the release zip) and Linux (one file).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod core;
 mod ini;
-mod payload {
-    include!(concat!(env!("OUT_DIR"), "/payload.rs"));
-
-    /// The stand-in DLL, inflated on first use (build.rs stores it deflated).
-    pub fn standin() -> &'static [u8] {
-        static DLL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        DLL.get_or_init(|| {
-            let dll = miniz_oxide::inflate::decompress_to_vec_with_limit(STANDIN_DEFLATED, STANDIN_LEN)
-                .expect("the embedded stand-in DLL is damaged");
-            assert_eq!(dll.len(), STANDIN_LEN, "the embedded stand-in DLL is damaged");
-            dll
-        })
-    }
-}
+#[cfg(windows)]
+mod fonts;
+mod hash;
+mod payload;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -29,6 +20,16 @@ fn main() -> eframe::Result<()> {
     // `truekeys-installer --install <dir>` / `--uninstall <dir>` / `--status <dir>`: the same
     // without a window (scripts, a terminal).
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--fonts` (Windows): which system fonts the window would use (it carries none of its own).
+    #[cfg(windows)]
+    if args.as_slice() == ["--fonts"] {
+        attach_console();
+        match fonts::system() {
+            Ok(defs) => println!("{:?}", defs.families),
+            Err(e) => eprintln!("error: {e}"),
+        }
+        return Ok(());
+    }
     if let [flag, dir] = args.as_slice() {
         attach_console();
         let dir = Path::new(dir);
@@ -55,7 +56,24 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([480.0, 360.0]),
         ..Default::default()
     };
-    eframe::run_native("truekeys installer", options, Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native(
+        "truekeys installer",
+        options,
+        Box::new(|cc| {
+            #[cfg(windows)]
+            if let Err(e) = fonts::install(&cc.egui_ctx) {
+                rfd::MessageDialog::new()
+                    .set_title("truekeys installer")
+                    .set_description(format!("Can't show the window: {e}.\n\nThe command line works without it: truekeys-installer --install <game folder>"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return Err(e.into());
+            }
+            #[cfg(not(windows))]
+            let _ = cc;
+            Ok(Box::new(App::new()))
+        }),
+    )
 }
 
 /// Windows: a window program has no console; from a terminal, print to the terminal's.

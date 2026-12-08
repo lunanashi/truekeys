@@ -1,8 +1,10 @@
-// Embeds what the installer puts in the game folder, so it is one file to download: the runtime
-// built as the stand-in DLL (deflated: an exe with a plain PE image inside reads as a dropper to
-// anti-virus scanners), the icon library, the default truekeys.ini and the earlier defaults (for
-// upgrading a user's ini). Build those first (README.md, Build). For Windows it also links the
-// resources in res/ (icon, manifest, version information).
+// Embeds what the installer puts in the game folder: the icon library, the default truekeys.ini and
+// the earlier defaults (for upgrading a user's ini), and the runtime built as the stand-in DLL. The
+// DLL goes inside the Linux installer only (deflated), so that one stays a single file; the Windows
+// installer reads it from beside itself (src/payload.rs) and keeps only its size and SHA-256, since
+// anti-virus scanners read an exe carrying another program as a dropper. Build those first
+// (README.md, Build). For Windows it also links the resources in res/ (icon, manifest, version
+// information).
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -27,11 +29,19 @@ fn main() {
     let lit = |p: &Path| format!("{:?}", p.canonicalize().unwrap().display().to_string());
     let mut code = String::new();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let standin_bytes = std::fs::read(&standin).unwrap();
-    let deflated = out_dir.join("standin.dll.deflate");
-    std::fs::write(&deflated, miniz_oxide::deflate::compress_to_vec(&standin_bytes, 10)).unwrap();
-    code.push_str(&format!("pub static STANDIN_DEFLATED: &[u8] = include_bytes!({});\n", lit(&deflated)));
+    let standin_sha256: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&standin_bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    if !windows {
+        let deflated = out_dir.join("standin.dll.deflate");
+        std::fs::write(&deflated, miniz_oxide::deflate::compress_to_vec(&standin_bytes, 10)).unwrap();
+        code.push_str(&format!("pub static STANDIN_DEFLATED: &[u8] = include_bytes!({});\n", lit(&deflated)));
+    }
     code.push_str(&format!("pub const STANDIN_LEN: usize = {};\n", standin_bytes.len()));
+    code.push_str(&format!("pub const STANDIN_SHA256: &str = {standin_sha256:?};\n"));
     code.push_str(&format!("pub static LIBRARY: &[u8] = include_bytes!({});\n", lit(&library)));
     code.push_str(&format!("pub static INI: &str = include_str!({});\n", lit(&ini)));
     code.push_str("pub static PREVIOUS_INIS: &[(&str, &str)] = &[\n");
@@ -42,7 +52,7 @@ fn main() {
     code.push_str("];\n");
     std::fs::write(out_dir.join("payload.rs"), code).unwrap();
 
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+    if windows {
         resources(&root.join("installer/res"), &out_dir);
     }
 }

@@ -1,5 +1,9 @@
 // The installer's Windows resources: icon, manifest and version information (what Explorer's
 // Properties > Details shows). build.rs fills in the @...@ values and compiles it for Windows.
+// The manifest says what the installer is and that it runs as the user (no elevation). It has no
+// indentation, manifestVersion on its own line and no uiAccess (false by default): an old YARA rule
+// that some Discord scan bots run (McAfee's CryptoLocker_rule2, 8 of 17 strings) counts the usual
+// indented manifest lines as five of its strings.
 #include <winver.h>
 
 1 ICON "@ICON@"

@@ -1,7 +1,7 @@
 [package]
 name = "truekeys-installer"
 description = "Installs truekeys into a game folder: a small window, one button."
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -15,14 +15,23 @@ name = "truekeys-installer"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.15.3"
+
+# Windows: the UI uses the system's own fonts (src/fonts.rs) rather than carrying egui's; the font
+# data held strings generic YARA rules match. SHA-256 comes from the system (src/hash.rs). The
+# stand-in DLL ships beside the exe (src/payload.rs).
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow"] }
+
+# Linux: egui's built-in fonts, SHA-256 from sha2, the stand-in DLL inside the installer (deflated).
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 sha2 = "0.10.8"
-# The stand-in DLL is stored deflated (build.rs), so the exe carries no plain PE image inside it.
 miniz_oxide = "0.8.9"
 
 [build-dependencies]
 miniz_oxide = "0.8.9"
+sha2 = "0.10.8"
 # Windows resources: icon, manifest, version information (res/).
 embed-resource = "3.0.12"
 

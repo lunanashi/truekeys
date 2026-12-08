@@ -15,10 +15,13 @@ Native keyboard & mouse controls for one console build of a game that PC hosts c
 
 ## Install
 
-1. Download the installer from [Releases](https://github.com/FiveNine/truekeys/releases):
-   `truekeys-installer.exe` on Windows, `truekeys-installer` on Linux (make it executable first:
-   right-click → Properties → *Allow executing*, or `chmod +x truekeys-installer`).
-2. Run it, press **Browse…** and pick the game folder (the one with the game's `.exe`). It checks
+1. Download from [Releases](https://github.com/FiveNine/truekeys/releases):
+   - **Windows:** `truekeys-<version>-windows.zip`. **Extract all of it** to a folder (right-click →
+     *Extract All…*): the installer needs `truekeys.dll` next to it, and running it from inside the
+     zip doesn't bring that along.
+   - **Linux:** `truekeys-installer` (one file; make it executable first: right-click → Properties →
+     *Allow executing*, or `chmod +x truekeys-installer`).
+2. Run the installer, press **Browse…** and pick the game folder (the one with the game's `.exe`). It checks
    that the game is the [supported build](#supported-build).
 3. Press **Install**.
 4. Start the game with your host the way you always do. **Shift+F10** turns truekeys off and on.
@@ -43,9 +46,16 @@ Without a window: `truekeys-installer --install <game folder>` (also `--uninstal
 
 The installer isn't code-signed yet, and a plug-in that stands in for a game DLL, patches the game's
 code and reads the keyboard looks a lot like malware to automatic scanners, so a few engines may
-flag it (generic names such as `W32.Malware.…` or `Wacatac…!ml`). Each release lists the files'
-SHA-256 so you can check yours against it on [VirusTotal](https://www.virustotal.com). Everything is
-built from the source in this repository ([Build](#build)); you can build it yourself.
+flag it (generic names such as `W32.Malware.…` or `Wacatac…!ml`). On Windows the plug-in ships as
+its own file (`truekeys.dll`, the one the installer puts in the game folder) rather than hidden
+inside the installer, so each can be checked on its own. Each release lists every file's SHA-256 so
+you can check yours on [VirusTotal](https://www.virustotal.com). Everything is built from the source
+in this repository ([Build](#build)); you can build it yourself.
+
+Some scan bots also run public YARA rules. Rules that match truekeys and why: `ProgramLanguage_Rust`
+and `TTP_lang_rust` (it's written in Rust), `DontDoThatNoReally` (credit-card-number patterns that
+match the digit table every Rust program uses to print numbers), `WaterBug_ComRat` (a count of one
+common x64 instruction pattern, met by the installer's GUI library).
 
 ## What it is
 
@@ -88,9 +98,12 @@ python3 tools/build_icon_library.py                                             
 cd installer
 cargo build --release --target x86_64-unknown-linux-gnu                                    # the Linux installer
 cargo xwin build --release --target x86_64-pc-windows-msvc                                 # the Windows installer
+cd ..
+python3 tools/package_release.py                                                           # out/release: the Windows zip, the Linux installer, SHA-256s
 ```
 
-The installer carries the three files it installs, so build them first. Tests:
+The installers carry the icon library and the ini, and the Linux one the DLL too (the Windows one
+reads `truekeys.dll` from beside itself and checks its SHA-256), so build those first. Tests:
 `cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime`, in
 `installer/` `cargo test --target x86_64-unknown-linux-gnu`, and
 `python3 -m unittest discover -s patcher` (use your host triple). After a change to
@@ -345,7 +358,10 @@ as `truekeys.ini.before-<n>`.
 - **Installer** (`installer/`, egui): finds the game exe by SHA-256, keeps the game's FidelityFX
   loader under another name and puts the runtime in its place (built with `--features standin`: a
   DLL whose entry starts truekeys and whose five exports jump to the original's), writes the icon
-  library, writes or upgrades `truekeys.ini`.
+  library, writes or upgrades `truekeys.ini`. On Windows it reads the runtime from `truekeys.dll`
+  beside itself (checked by SHA-256), hashes with the system's SHA-256 (CNG) and draws its window
+  with the system's fonts, so it carries no other program, hash code or font data of its own; the
+  Linux installer is one file with everything inside.
 - **Stand-in start-up** (`crates/runtime/src/standin.rs`): the host maps the game's DLLs and calls
   their entry before the game's own; truekeys' entry checks the image is the supported build
   (header time stamp and size) and starts the plug-in there, before any game code runs.
@@ -371,7 +387,7 @@ crates/controls   the controls
 crates/runtime    the runtime (keycaps, start-up); with --features standin, the DLL the installer puts in
 installer/        the installer (Windows and Linux)
 patcher/          the older patcher, ini_upgrade.py (brings an old truekeys.ini up to date)
-tools/            build_icon_library.py, previous_defaults.py (config/previous from git)
+tools/            build_icon_library.py, previous_defaults.py (config/previous from git), package_release.py
 assets/keycaps    keycap and stick pictures (glyphs.bin = keycap order)
 assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
 config/           default truekeys.ini; previous/: every earlier default (for the upgrade)
