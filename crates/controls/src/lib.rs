@@ -443,6 +443,9 @@ mod game {
     // --- Mouse wheel ---------------------------------------------------------------------
 
     static WHEEL: AtomicI32 = AtomicI32::new(0);
+    /// Raw wheel movement for the map. Unlike the virtual wheel keys, the map keeps the Windows
+    /// delta so a partial or multi-notch wheel message can produce a proportional zoom step.
+    static MAP_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
     /// The step wants the Windows cursor out (a menu, `[mouse] menu_cursor`); the window procedure
     /// (on the window's thread, which owns the cursor's show count) does it and notes it in CURSOR_OUT.
     static CURSOR_WANT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -469,6 +472,7 @@ mod game {
         }
         if msg == host::os::WM_MOUSEWHEEL {
             let delta = ((wparam >> 16) as u16) as i16;
+            MAP_WHEEL_DELTA.fetch_add(i32::from(delta), Ordering::Relaxed);
             WHEEL.fetch_add(i32::from(delta.signum()), Ordering::Relaxed);
         }
         host::os::call_window_proc(OLD_WNDPROC.load(Ordering::Acquire), hwnd, msg, wparam, lparam)
@@ -1481,6 +1485,7 @@ mod game {
         // The world map (worldmap.rs): W A S D pan it, the wheel zooms it, a left-button drag pans
         // it; a left click without a drag does what [menu] says (accept: a waypoint).
         let on_map = state == "menu" && k.installed_map && crate::worldmap::open(now, 300);
+        let map_wheel_delta = MAP_WHEEL_DELTA.swap(0, Ordering::Relaxed);
         let mut map_click: Option<u16> = None;
         if on_map && !k.map_open {
             crate::worldmap::reset_cursor();
@@ -1495,10 +1500,9 @@ mod game {
                 let step = k.cfg.map_pan_speed * dt as f32 / 1000.0;
                 crate::worldmap::pan(x as f32 * step, y as f32 * step);
             }
-            for (code, notch) in [(config::WHEEL_UP, 1), (config::WHEEL_DOWN, -1)] {
-                if held.contains(&code) && !k.down.get(&code).copied().unwrap_or(false) {
-                    crate::worldmap::zoom(if k.cfg.map_wheel_invert { -notch } else { notch });
-                }
+            if map_wheel_delta != 0 {
+                let delta = if k.cfg.map_wheel_invert { -map_wheel_delta } else { map_wheel_delta };
+                crate::worldmap::zoom_delta(delta);
             }
             let button = held.contains(&0x01);
             if button && !k.map_button {

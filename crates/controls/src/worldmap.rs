@@ -75,8 +75,8 @@ static PAN_X: AtomicU32 = AtomicU32::new(0);
 static PAN_Y: AtomicU32 = AtomicU32::new(0);
 /// World units per screen pixel at zoom 1.
 const SCALE: f32 = 2.5;
-/// Queued wheel notches (+ in, - out).
-static ZOOM_NOTCHES: AtomicI32 = AtomicI32::new(0);
+/// Queued raw Windows wheel delta (+ in, - out; 120 is one standard notch).
+static ZOOM_DELTA: AtomicI32 = AtomicI32::new(0);
 /// The mouse's point on the map (0..1 each way), f32 bits; and whether the mouse moved since the
 /// map opened (until then the map keeps its own centred cursor).
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3F00_0000); // 0.5
@@ -94,8 +94,9 @@ pub static DRAG_INVERT: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// Pans / zooms applied (for the log).
 pub static APPLIED: AtomicU32 = AtomicU32::new(0);
 
-/// Each wheel notch zooms by this much.
-const NOTCH_FACTOR: f32 = 1.25;
+/// Each standard wheel notch zooms by this much. Applying this as a power of the raw wheel delta
+/// keeps partial wheel reports proportional while retaining the native map's useful range.
+const NOTCH_FACTOR: f32 = 1.24;
 
 pub fn set_base(base: usize) {
     BASE.store(base, Ordering::Release);
@@ -136,9 +137,9 @@ pub fn pan(x: f32, y: f32) {
     }
 }
 
-/// Zooms by `notches` wheel notches (+ in) at the next map update.
-pub fn zoom(notches: i32) {
-    ZOOM_NOTCHES.fetch_add(notches, Ordering::AcqRel);
+/// Queues raw Windows wheel movement (`delta > 0` zooms in; 120 is one standard notch).
+pub fn zoom_delta(delta: i32) {
+    ZOOM_DELTA.fetch_add(delta, Ordering::AcqRel);
 }
 
 /// Moves the mouse's cursor on the map by a share of the screen (+x right, +y down).
@@ -193,7 +194,7 @@ pub fn clear() {
     DRAG_ON.store(0, Ordering::Release);
     PAN_X.store(0, Ordering::Relaxed);
     PAN_Y.store(0, Ordering::Relaxed);
-    ZOOM_NOTCHES.store(0, Ordering::Relaxed);
+    ZOOM_DELTA.store(0, Ordering::Relaxed);
 }
 
 /// A view move of (`right`, `down`) screen pixels as a change of the camera's target: screen right
@@ -265,7 +266,7 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
     }
     let x = f32::from_bits(PAN_X.swap(0, Ordering::AcqRel));
     let y = f32::from_bits(PAN_Y.swap(0, Ordering::AcqRel));
-    let notches = ZOOM_NOTCHES.swap(0, Ordering::AcqRel).clamp(-12, 12);
+    let wheel_delta = ZOOM_DELTA.swap(0, Ordering::AcqRel).clamp(-1440, 1440);
     let mut moved = false;
     if DRAG_ON.swap(0, Ordering::AcqRel) != 0 {
         let at = |x: &AtomicU32, y: &AtomicU32| Vec4([f32::from_bits(x.load(Ordering::Relaxed)), f32::from_bits(y.load(Ordering::Relaxed)), 0.0, 0.0]);
@@ -306,7 +307,7 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
         set(handler, &at);
     }
     let interior = ((camera + 0x3CC) as *const u8).read() != 0;
-    if notches < 0 && interior {
+    if wheel_delta < 0 && interior {
         // Wheel down in an interior's view: back out to the world map, as the pad does.
         let manager = ((base + MANAGER) as *const usize).read_unaligned();
         let held = manager > 0x10000 && manager & 7 == 0 && ((manager + 0x486) as *const u8).read() != 0;
@@ -320,11 +321,21 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
             moved = true;
         }
     }
-    if notches != 0 && !interior {
+    if wheel_delta != 0 && !interior {
         stop_easing(camera);
+        let magnitude = wheel_delta.unsigned_abs();
+        let whole = magnitude / 120;
+        let remainder = magnitude % 120;
         let mut factor = 1.0f32;
-        for _ in 0..notches.unsigned_abs() {
-            factor *= if notches > 0 { NOTCH_FACTOR } else { 1.0 / NOTCH_FACTOR };
+        for _ in 0..whole {
+            factor *= NOTCH_FACTOR;
+        }
+        // `no_std` has no powf; linearly interpolate the last fraction. At one full notch this
+        // is exactly NOTCH_FACTOR, and for zoom-out the reciprocal preserves symmetry.
+        let partial = 1.0 + (NOTCH_FACTOR - 1.0) * remainder as f32 / 120.0;
+        factor *= partial;
+        if wheel_delta < 0 {
+            factor = 1.0 / factor;
         }
         let about = cursor().unwrap_or(Vec4([0.5, 0.5, 0.0, 0.0]));
         let zoom_about: unsafe extern "system" fn(usize, f32, *const Vec4) -> u8 = core::mem::transmute(base + ZOOM_ABOUT);
