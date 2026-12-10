@@ -24,7 +24,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::peek::{obj, ptr, r16, r32, r64, r8, rel as h_rel};
 
@@ -82,7 +82,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static LOCK_X: AtomicU32 = AtomicU32::new(0);
 static LOCK_Y: AtomicU32 = AtomicU32::new(0);
-/// F7 asks for a dump of the focus trees (generation; taken by the next walk).
+/// F11 asks for a dump of the focus trees (generation; taken by the next walk).
 static DUMP_ASK: AtomicU32 = AtomicU32::new(0);
 static DUMP_DONE: AtomicU32 = AtomicU32::new(0);
 static DUMPS: AtomicU32 = AtomicU32::new(0);
@@ -152,7 +152,27 @@ pub fn set_pointer(on: bool, x: f32, y: f32) {
         ON_ITEM.store(false, Ordering::Relaxed);
         ACTIVE.store(false, Ordering::Relaxed);
         LOCKED.store(false, Ordering::Relaxed);
+        ON_CONTROL.store(false, Ordering::Relaxed);
+        DRAG.store(DRAG_NONE, Ordering::Relaxed);
+        LR_STEPS.store(0, Ordering::Relaxed);
     }
+}
+
+/// The step's view of the left button while a menu is up (Settings arrows, sliders, scrollbar).
+pub fn set_button(down: bool) {
+    BUTTON.store(down, Ordering::Relaxed);
+}
+
+/// The left button belongs to a Settings control (`<` / `>`, a slider bar, the scrollbar) rather
+/// than to accept: the step keeps it from pressing Enter.
+pub fn on_control() -> bool {
+    installed() && (ON_CONTROL.load(Ordering::Relaxed) || DRAG.load(Ordering::Relaxed) != DRAG_NONE)
+}
+
+/// Left / right steps the Settings controls asked for (negative: left). The step presses the native
+/// Left / Right keys for them, one at a time.
+pub fn take_lr() -> i32 {
+    LR_STEPS.swap(0, Ordering::Relaxed)
 }
 
 /// A click in the menu should go through: the hover isn't working this menu, or the pointer is
@@ -233,6 +253,7 @@ fn frame(base: usize) {
     let now = host::sys::now_ms();
     let (px, py) = (f32::from_bits(PX.load(Ordering::Relaxed)), f32::from_bits(PY.load(Ordering::Relaxed)));
     let mut any = false;
+    let mut settings = false;
     for (i, slot) in SYSTEMS.iter().enumerate() {
         let ui = slot.load(Ordering::Relaxed);
         if ui == 0 {
@@ -251,11 +272,17 @@ fn frame(base: usize) {
         }
         if MENU_ON.load(Ordering::Relaxed) {
             any |= walk(base, i, &entries, now, px, py);
+            settings |= settings_controls(base, &entries, now, px, py);
         }
     }
     if dump {
         DUMP_DONE.store(ask, Ordering::Relaxed);
     }
+    if !settings {
+        ON_CONTROL.store(false, Ordering::Relaxed);
+        DRAG.store(DRAG_NONE, Ordering::Relaxed);
+    }
+    PREV_BUTTON.store(BUTTON.load(Ordering::Relaxed), Ordering::Relaxed);
     ACTIVE.store(any, Ordering::Relaxed);
 }
 
@@ -269,6 +296,105 @@ fn widget_of(holder: usize) -> Option<usize> {
 
 fn visible(base: usize, w: usize) -> bool {
     obj(base, w) && r32(w + 0x148) & 0x400 == 0 && r8(w + 0x155) == 1
+}
+
+const HUD_PAUSE_MENU: u32 = 0x01C4_6AD2;
+const HUD_FILE_PICKER: u32 = 0xB166_58E1;
+const SYSTEM_PAUSE: usize = 0x0744_6278;
+
+pub fn system_paused(base: usize) -> bool {
+    r8(base + SYSTEM_PAUSE) == 1
+}
+
+pub fn pause_menu_open(base: usize) -> bool {
+    system_paused(base) && hud_visible(base, HUD_PAUSE_MENU)
+}
+
+pub fn file_picker_screen(base: usize) -> Option<crate::menu_confirm::ConfirmScreen> {
+    use crate::menu_confirm::ConfirmScreen;
+    if !system_paused(base) || !hud_visible(base, HUD_FILE_PICKER) {
+        return None;
+    }
+    let mut dialog = None;
+    for system in &SYSTEMS {
+        let ui = system.load(Ordering::Acquire);
+        if !ptr(ui) || r64(ui) != base + UI_VTABLE {
+            continue;
+        }
+        for (count, screens) in stack(ui) {
+            for i in 0..count {
+                let wrapper = r64(screens + 8 * i);
+                if !ptr(wrapper) || r8(wrapper + 8) != 0 {
+                    continue;
+                }
+                let node = r64(wrapper);
+                if !obj(base, node) || r64(node) != base + 0x061B_9F10 {
+                    continue;
+                }
+                let Some(widget) = widget_of(r64(node + 0x30)) else { continue };
+                if r64(widget) != base + 0x0631_1FE0 || r32(widget + 0x16C) != 1 {
+                    continue;
+                }
+                let children = r64(widget + 0x170);
+                if !ptr(children) {
+                    continue;
+                }
+                let list = r64(children);
+                if !obj(base, list) || r64(list) != base + 0x0631_AD00 {
+                    continue;
+                }
+                // Load has only the occupied slots, while save has the full list.
+                let rows = r32(list + 0x16C);
+                if !(1..=15).contains(&rows) || r32(node + 0x1A8) != rows {
+                    continue;
+                }
+                match ConfirmScreen::file_picker(visible(base, widget), focus_active(node)) {
+                    Some(ConfirmScreen::FileSlots) => return Some(ConfirmScreen::FileSlots),
+                    Some(ConfirmScreen::FileDialog) => dialog = Some(ConfirmScreen::FileDialog),
+                    _ => {}
+                }
+            }
+        }
+    }
+    dialog
+}
+
+// Food, drinks and workout weights share a picker. Its list flags and the
+// number of rows are item data and can change as new items come into view.
+pub fn item_picker_open(base: usize) -> bool {
+    for system in &SYSTEMS {
+        let ui = system.load(Ordering::Acquire);
+        if !ptr(ui) || r64(ui) != base + UI_VTABLE {
+            continue;
+        }
+        let entries = stack(ui);
+        let [(1, screens)] = entries.as_slice() else { continue };
+        let wrapper = r64(*screens);
+        if !ptr(wrapper) || r8(wrapper + 8) != 0 {
+            continue;
+        }
+        let node = r64(wrapper);
+        let (_, count_at, list_at, _) = layout(false);
+        if !obj(base, node) || r64(node) != base + 0x061B_9F10 || !focus_active(node)
+            || r16(node + count_at) != 0 || r32(node + list_at) == 0
+        {
+            continue;
+        }
+        let Some(root) = widget_of(r64(node + 0x30)) else { continue };
+        if !picker_widget_visible(base, root) || r64(root) != base + 0x0631_1FE0 || r32(root + 0x16C) != 1 {
+            continue;
+        }
+        let children = r64(root + 0x170);
+        let list = if ptr(children) { r64(children) } else { 0 };
+        if picker_widget_visible(base, list) && r64(list) == base + 0x0631_B060 {
+            return true;
+        }
+    }
+    false
+}
+
+fn picker_widget_visible(base: usize, widget: usize) -> bool {
+    obj(base, widget) && crate::picker::widget_visible(r32(widget + 0x148), r8(widget + 0x155))
 }
 
 fn focus_active(node: usize) -> bool {
@@ -680,7 +806,311 @@ fn walk(base: usize, i: usize, entries: &[(usize, usize)], now: u64, nx: f32, ny
     true
 }
 
-// --- F7: the focus trees, to truekeys-menu-tree-<n>.txt -------------------------------------------
+// --- Settings: the rows' < > arrows, 1-10 slider bars and the list's scrollbar --------------------
+//
+// The Settings screen is a controller (vtable 0x1461B9F10) whose widget is a scroll viewport holding
+// one dyn list (0x14631B060); the list's rows each hold a value cluster (0x14631AD00) whose children
+// [3] and [4] are the `<` and `>` arrows (0x146310470). A click on an arrow (held: repeats) or a drag
+// along a slider bar becomes native Left / Right presses for the focused row, the keys the game
+// itself reads (FRONTEND_LEFT / GAME_MENU_DECREASE_SLIDER and the right ones). A press on the strip
+// right of the list, or a drag down it, moves the focus to that share of the list's items (the
+// controller's +0x1A8 holds all of them, not only the rows built), which scrolls them into view.
+// The focus moves through the same request + ProcessFocus as the hover. No hooks of its own.
+
+const SETTINGS_CTRL: usize = 0x061B_9F10;
+const SETTINGS_DYN_LIST: usize = 0x0631_B060;
+const SETTINGS_CLUSTER: usize = 0x0631_AD00;
+const SETTINGS_ARROW: usize = 0x0631_0470;
+/// A held arrow repeats after this long, then every ARROW_REPEAT_MS.
+const ARROW_FIRST_MS: u64 = 280;
+const ARROW_REPEAT_MS: u64 = 145;
+/// The scrollbar strip: from just left of the list's right edge to this far right (share of the
+/// window's width).
+const TRACK_LEFT: f32 = 0.004;
+const TRACK_RIGHT: f32 = 0.022;
+
+const DRAG_NONE: u8 = 0;
+const DRAG_ARROW: u8 = 1;
+const DRAG_SLIDER: u8 = 2;
+const DRAG_TRACK: u8 = 3;
+
+/// The left button (from the step), and as the last frame saw it.
+static BUTTON: AtomicBool = AtomicBool::new(false);
+static PREV_BUTTON: AtomicBool = AtomicBool::new(false);
+/// The pointer is over a Settings control (the left button goes to it).
+static ON_CONTROL: AtomicBool = AtomicBool::new(false);
+/// The pointer position the last hit test ran for.
+static CONTROL_PTR: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Left / right steps for the step to press (negative: left).
+static LR_STEPS: AtomicI32 = AtomicI32::new(0);
+/// What the held left button is doing: DRAG_*; an arrow's direction and next repeat; a slider's
+/// anchor x and pixels per step (f32 bits).
+static DRAG: AtomicU8 = AtomicU8::new(DRAG_NONE);
+static DRAG_DIR: AtomicI32 = AtomicI32::new(0);
+static DRAG_NEXT: AtomicU64 = AtomicU64::new(0);
+static SLIDER_X: AtomicU32 = AtomicU32::new(0);
+static SLIDER_STEP: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct SettingsList {
+    ctrl: usize,
+    root: usize,
+    inner: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Hit {
+    /// `<` (-1) or `>` (+1).
+    Arrow(i32),
+    /// The value / slider bar, this wide (pixels).
+    Slider(f32),
+}
+
+/// The Settings list's dyn list: the viewport's only child, or the widget itself.
+fn settings_inner(base: usize, root: usize) -> Option<usize> {
+    if !visible(base, root) {
+        return None;
+    }
+    let count = r32(root + 0x16C) as i32;
+    let arr = r64(root + 0x170);
+    if count == 1 && ptr(arr) {
+        let only = r64(arr);
+        if visible(base, only) && r64(only) == base + SETTINGS_DYN_LIST && (2..=512).contains(&(r32(only + 0x16C) as i32)) {
+            return Some(only);
+        }
+    }
+    (r64(root) == base + SETTINGS_DYN_LIST && (2..=512).contains(&count)).then_some(root)
+}
+
+/// The Settings controller on the screen stack, if it has the focus.
+fn settings_list(base: usize, entries: &[(usize, usize)]) -> Option<SettingsList> {
+    for &(n, screens) in entries {
+        for s in 0..n {
+            let wrapper = r64(screens + 8 * s);
+            if !ptr(wrapper) || r8(wrapper + 8) != 0 {
+                continue;
+            }
+            let ctrl = r64(wrapper);
+            if !obj(base, ctrl) || r64(ctrl) != base + SETTINGS_CTRL || !focus_active(ctrl) {
+                continue;
+            }
+            let Some(root) = widget_of(r64(ctrl + 0x30)) else { continue };
+            if let Some(inner) = settings_inner(base, root) {
+                return Some(SettingsList { ctrl, root, inner });
+            }
+        }
+    }
+    None
+}
+
+/// The list's selectable rows (widget, item id), section headers left out.
+fn settings_rows(base: usize, inner: usize) -> Vec<(usize, i32)> {
+    let count = r32(inner + 0x16C) as i32;
+    let arr = r64(inner + 0x170);
+    let mut rows = Vec::new();
+    if !(1..=512).contains(&count) || !ptr(arr) {
+        return rows;
+    }
+    let is_list = dyn_list(base, inner);
+    for i in 0..count {
+        let c = r64(arr + 8 * i as usize);
+        if !visible(base, c) || !has_highlight(base, c, 0) {
+            continue;
+        }
+        let id = if is_list { item_id(base, inner, i) } else { i };
+        if id >= 0 {
+            rows.push((c, id));
+        }
+    }
+    rows
+}
+
+/// A row's `<` / `>` arrow or its value / slider bar under the point.
+fn row_hit(base: usize, w: usize, px: f32, py: f32, depth: usize) -> Option<Hit> {
+    if depth > 3 || !visible(base, w) {
+        return None;
+    }
+    let count = r32(w + 0x16C) as usize;
+    let arr = r64(w + 0x170);
+    if count == 0 || count > 16 || !ptr(arr) {
+        return None;
+    }
+    if r64(w) == base + SETTINGS_CLUSTER && count >= 5 {
+        let mut left_x = None;
+        for (idx, dir) in [(3usize, -1i32), (4, 1)] {
+            let arrow = r64(arr + 8 * idx);
+            if visible(base, arrow) && r64(arrow) == base + SETTINGS_ARROW {
+                if let Some(r) = bounds(base, arrow) {
+                    if idx == 3 {
+                        left_x = Some(r[0]);
+                    }
+                    if contains(r, px, py).is_some() {
+                        return Some(Hit::Arrow(dir));
+                    }
+                }
+            }
+        }
+        // Left of `<` inside the cluster: the value / slider bar.
+        if let Some([cx, cy, cw, ch]) = bounds(base, w) {
+            let bar_end = left_x.unwrap_or(cx + cw);
+            if px >= cx - 120.0 && px < bar_end && py >= cy && py <= cy + ch {
+                return Some(Hit::Slider((bar_end - cx).max(160.0)));
+            }
+        }
+    }
+    for i in 0..count {
+        if let Some(hit) = row_hit(base, r64(arr + 8 * i), px, py, depth + 1) {
+            return Some(hit);
+        }
+    }
+    // A bare 1-10 bar with no arrows: the row's child [2], wide (on/off boxes are 64 x 64).
+    if depth == 0 && count >= 3 {
+        let bar = r64(arr + 16);
+        if visible(base, bar) {
+            if let Some(r) = bounds(base, bar) {
+                if r[2] >= 180.0 && contains(r, px, py).is_some() {
+                    return Some(Hit::Slider(r[2]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The scrollbar strip, as shares of the window: (x0, x1, y0, y1).
+fn track(base: usize, root: usize) -> Option<(f32, f32, f32, f32)> {
+    let [rx, ry, rw, rh] = bounds(base, root)?;
+    let [tx, ty, tw, th] = bounds(base, top_root(root))?;
+    if tw <= 1.0 || th <= 1.0 || rw <= 1.0 || rh <= 1.0 {
+        return None;
+    }
+    let right = (rx + rw - tx) / tw;
+    Some((right - TRACK_LEFT, right + TRACK_RIGHT, (ry - ty) / th, (ry + rh - ty) / th))
+}
+
+/// Asks the Settings controller to focus item `id` (it scrolls the item into view).
+fn focus_item(base: usize, ctrl: usize, id: i32) {
+    if r32(ctrl + 0x19C) as i32 == id {
+        return;
+    }
+    LAST_LIST.store(ctrl, Ordering::Relaxed);
+    LAST_ITEM.store(id as u32, Ordering::Relaxed);
+    // SAFETY: the controller's request fields, then the game's ProcessFocus (prologue checked), as
+    // the hover does.
+    unsafe {
+        ((ctrl + 0x180) as *mut u32).write_unaligned(id as u32);
+        ((ctrl + 0x184) as *mut u32).write_unaligned(u32::MAX);
+        let focus_ctrl: unsafe extern "system" fn(usize, u32, u8) = core::mem::transmute(base + CTRL_PROCESS_FOCUS);
+        focus_ctrl(ctrl, 3, 1);
+    }
+    FOCUS_MOVES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The scrollbar at height `ny`: the focus goes to that share of all the list's items. Rows outside
+/// the built window: the window's nearest edge row, so the list moves toward it each frame and stops
+/// once it is built (no running on, as a middle-click scroll would).
+fn scroll_to(base: usize, list: SettingsList, y0: f32, y1: f32, ny: f32) {
+    let rows = settings_rows(base, list.inner);
+    if rows.len() < 2 || y1 <= y0 {
+        return;
+    }
+    let (first, last) = (rows[0].1, rows[rows.len() - 1].1);
+    let all = r32(list.ctrl + 0x1A8) as i32;
+    let total = if (2..=512).contains(&all) { all } else { (last + 1).max(rows.len() as i32) };
+    let t = ((ny - y0) / (y1 - y0)).clamp(0.0, 1.0);
+    let want = ((t * (total - 1) as f32 + 0.5) as i32).clamp(0, total - 1);
+    let id = if want <= first {
+        first
+    } else if want >= last {
+        last
+    } else {
+        rows.iter().map(|r| r.1).min_by_key(|id| (id - want).abs()).unwrap_or(want)
+    };
+    focus_item(base, list.ctrl, id);
+}
+
+/// One frame of the Settings controls. Returns whether the Settings list is up.
+fn settings_controls(base: usize, entries: &[(usize, usize)], now: u64, nx: f32, ny: f32) -> bool {
+    let Some(list) = settings_list(base, entries) else { return false };
+    let button = BUTTON.load(Ordering::Relaxed);
+    let pressed = button && !PREV_BUTTON.load(Ordering::Relaxed);
+    if !button {
+        DRAG.store(DRAG_NONE, Ordering::Relaxed);
+    }
+    let (px, py) = match bounds(base, top_root(list.root)) {
+        Some([rx, ry, rw, rh]) => (rx + nx * rw, ry + ny * rh),
+        None => (nx, ny),
+    };
+    let strip = track(base, list.root);
+    let on_track = strip.is_some_and(|(x0, x1, y0, y1)| nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1);
+    // What is under the pointer: only looked up when it moved, or on a press.
+    let key = (u64::from(nx.to_bits()) << 32) | u64::from(ny.to_bits());
+    let moved = CONTROL_PTR.swap(key, Ordering::Relaxed) != key;
+    let mut hit: Option<(Hit, i32)> = None;
+    if !on_track && (moved || pressed) && DRAG.load(Ordering::Relaxed) == DRAG_NONE {
+        let clip = bounds(base, list.root);
+        for (row, id) in settings_rows(base, list.inner) {
+            let Some(r) = bounds(base, row) else { continue };
+            if !visible_in_clip(r, clip, px, py) || contains(r, px, py).is_none() {
+                continue;
+            }
+            hit = row_hit(base, row, px, py, 0).map(|h| (h, id));
+            break;
+        }
+    }
+    if DRAG.load(Ordering::Relaxed) == DRAG_NONE && (moved || pressed) {
+        ON_CONTROL.store(on_track || hit.is_some(), Ordering::Relaxed);
+    }
+    if pressed {
+        if on_track {
+            DRAG.store(DRAG_TRACK, Ordering::Relaxed);
+        } else if let Some((h, id)) = hit {
+            focus_item(base, list.ctrl, id);
+            match h {
+                Hit::Arrow(dir) => {
+                    LR_STEPS.fetch_add(dir, Ordering::Relaxed);
+                    DRAG_DIR.store(dir, Ordering::Relaxed);
+                    DRAG_NEXT.store(now + ARROW_FIRST_MS, Ordering::Relaxed);
+                    DRAG.store(DRAG_ARROW, Ordering::Relaxed);
+                }
+                Hit::Slider(width) => {
+                    SLIDER_X.store(px.to_bits(), Ordering::Relaxed);
+                    SLIDER_STEP.store((width / 10.0).clamp(18.0, 48.0).to_bits(), Ordering::Relaxed);
+                    DRAG.store(DRAG_SLIDER, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    if !button {
+        return true;
+    }
+    match DRAG.load(Ordering::Relaxed) {
+        DRAG_ARROW if now >= DRAG_NEXT.load(Ordering::Relaxed) => {
+            LR_STEPS.fetch_add(DRAG_DIR.load(Ordering::Relaxed), Ordering::Relaxed);
+            DRAG_NEXT.store(now + ARROW_REPEAT_MS, Ordering::Relaxed);
+        }
+        DRAG_SLIDER => {
+            let anchor = f32::from_bits(SLIDER_X.load(Ordering::Relaxed));
+            let step = f32::from_bits(SLIDER_STEP.load(Ordering::Relaxed));
+            let steps = ((px - anchor) / step) as i32;
+            if steps != 0 {
+                SLIDER_X.store((anchor + steps as f32 * step).to_bits(), Ordering::Relaxed);
+                LR_STEPS.fetch_add(steps, Ordering::Relaxed);
+            }
+        }
+        DRAG_TRACK => {
+            if let Some((_, _, y0, y1)) = strip {
+                scroll_to(base, list, y0, y1, ny);
+            }
+            // The rows move under a still pointer: the hover waits until it moves away.
+            wheel_moved();
+        }
+        _ => {}
+    }
+    true
+}
+
+// --- F11: the focus trees, to truekeys-menu-tree-<n>.txt -------------------------------------------
 
 const DUMP_LINES: usize = 6000;
 
@@ -790,4 +1220,46 @@ fn write_dump(base: usize, ui: usize, entries: &[(usize, usize)], nx: f32, ny: f
     text.push('\n');
     let path = host::sys::WidePath::join(&[&host::sys::exe_dir()], &alloc::format!("truekeys-menu-tree-{n}.txt"));
     host::sys::write_file_atomic(&path, text.as_bytes());
+}
+
+// The shop component in the supported build's HUD table.
+const HUD_MANAGER: usize = 0x0999_ABD8;
+const HUD_STANDARD_STATE: usize = 0x04DF_8430;
+const HUD_SHOP: u32 = 0x4CE0_2008;
+
+fn hud_visible(base: usize, hash: u32) -> bool {
+    let manager = r64(base + HUD_MANAGER);
+    if !ptr(manager) {
+        return false;
+    }
+    let entries = r64(manager + 0x20);
+    let count = usize::from(r16(manager + 0x28));
+    if !ptr(entries) || !(1..=4096).contains(&count) {
+        return false;
+    }
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let entry = entries + middle * 16;
+        match r32(entry).cmp(&hash) {
+            core::cmp::Ordering::Less => low = middle + 1,
+            core::cmp::Ordering::Greater => high = middle,
+            core::cmp::Ordering::Equal => {
+                let component = r64(entry + 8);
+                if !ptr(component) {
+                    return false;
+                }
+                let vtable = r64(component);
+                return ptr(vtable) && r64(vtable + 0x28) == base + HUD_STANDARD_STATE
+                    && r8(component + 0x3A) == 2 && r16(component + 0x38) == 0
+                    && r32(component + 0x34) & 3 != 1;
+            }
+        }
+    }
+    false
+}
+
+pub fn shop_open(base: usize) -> bool {
+    hud_visible(base, HUD_SHOP)
 }

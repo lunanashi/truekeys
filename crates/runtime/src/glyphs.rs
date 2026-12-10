@@ -62,6 +62,9 @@ const RIGHT_SCROLL_ICON: u32 = 2001;
 const W_SCROLL_ICON: u32 = 2002;
 /// The Left and Right arrow keycaps side by side (EXTRA 2003).
 const ARROWS_LR_ICON: u32 = 2003;
+/// Both mouse buttons on one mouse (EXTRA 2004): a prompt asking for two actions that are the
+/// left and the right button (the gym's lift: LT + RT).
+const BOTH_BUTTONS_ICON: u32 = 2004;
 /// (action a prompt asks for, the action the ini binds for that input in a layer).
 const SAME_INPUT: &[(&str, &str)] = &[("GAME_MENU_RIGHT_AXIS_Y", "HUD_QUICK_SELECT_RIGHT_AXIS_Y")];
 
@@ -91,6 +94,7 @@ static GLYPHS: &[u8] = include_bytes!("../../../assets/keycaps/glyphs.bin");
 struct State {
     cfg: Config,
     ini_stamp: u64,
+    menu_space_alias: bool,
     state: &'static str,
     keycaps: Vec<u16>,
     /// (Xbox icon number, keycap icon number) for `state`.
@@ -110,6 +114,9 @@ static FINDS: AtomicU32 = AtomicU32::new(0);
 static LISTS: AtomicU32 = AtomicU32::new(0);
 /// Hint widgets marked for rebuild: (widget, token fingerprint, last marked ms, times).
 static HINTS: Lock<Vec<(usize, u64, u64, u32)>> = Lock::new(Vec::new());
+
+static CONFIRM_HINTS: Lock<Vec<(usize, u64)>> = Lock::new(Vec::new());
+static CONFIRM_HINTS_LAST_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 fn keycap_codes() -> Vec<u16> {
     let g = GLYPHS;
@@ -172,6 +179,7 @@ fn refresh(st: &mut State) {
         if let Some(bytes) = fs::read(INI, 1 << 20) {
             let (cfg, notes) = Config::parse(&String::from_utf8_lossy(&bytes));
             log::line(format_args!("settings: {INI} read ({} problem lines)", notes.len()));
+            st.menu_space_alias = icons::menu_space_alias(&cfg);
             st.cfg = cfg;
             changed = true;
         }
@@ -243,10 +251,13 @@ unsafe extern "system" fn icon_list(a: usize, list: *mut u32, c: usize, d: usize
                 refresh(st);
                 n = (list.cast::<u8>().add(0x18).cast::<u32>().read() as usize).min(6);
                 let mut shown = [0u32; 6];
+                let confirm_hint = n == 1 && st.url.is_some()
+                    && (truekeys_controls::runtime::picker_space_hint() || truekeys_controls::runtime::shop_hints().1);
                 for idx in 0..n {
                     let id = list.add(idx).read();
                     saved[idx] = id;
-                    let to = st.map.iter().find(|(from, _)| *from == id).map_or(id, |&(_, to)| to);
+                    let confirm_cap = if confirm_hint { icons::picker_accept_keycap(&st.keycaps, id) } else { None };
+                    let to = confirm_cap.unwrap_or_else(|| st.map.iter().find(|(from, _)| *from == id).map_or(id, |&(_, to)| to));
                     shown[idx] = to;
                     list.add(idx).write(to);
                 }
@@ -269,6 +280,7 @@ pub unsafe fn install(base: usize) {
     let mut st = State {
         cfg: Config::parse("").0,
         ini_stamp: 0,
+        menu_space_alias: false,
         state: "menu",
         keycaps: keycap_codes(),
         map: Vec::new(),
@@ -360,8 +372,55 @@ fn log_unknown(token: &str, site: &str, found: impl core::fmt::Display) {
     }
 }
 
+/// For confirmation tokens, use the UI's current scope as the hint is built.
+fn confirm_uses_space(st: &State, action: &str) -> bool {
+    use truekeys_controls::runtime;
+    if icons::is_menu_accept(action) {
+        (st.menu_space_alias && (st.state == "menu" || runtime::pause_menu_open(game_base())))
+            || (action == "FRONTEND_ACCEPT"
+                && runtime::file_hint_action(game_base()) == Some(action))
+    } else {
+        action == "FEED_MESSAGE_ACCEPT" && runtime::file_hint_action(game_base()) == Some(action)
+    }
+}
+
+/// The key the player presses for `action` now (in this state, else in any).
+fn key_now(st: &State, action: &str) -> Option<u16> {
+    icons::key_for_action(&st.cfg, st.state, action).or_else(|| icons::key_for_action_anywhere(&st.cfg, action))
+}
+
+/// A picture for a token naming several actions (`INPUTHC_0x..,INPUTHC_0x..`) pressed together,
+/// when their keys have one: the left + right mouse buttons -> both buttons lit.
+fn combined_icon(st: &mut State, token: &str) -> Option<u32> {
+    let body = token.trim_start_matches('~');
+    let body = &body[..body.find(['~', '|']).unwrap_or(body.len())];
+    if !body.contains(',') {
+        return None;
+    }
+    let mut keys: Vec<u16> = body.split(',').filter_map(token_action).filter_map(|a| key_now(st, &a)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let (left, right) = (crate::config::key_code("Mouse1")?, crate::config::key_code("Mouse2")?);
+    let icon = (keys.len() == 2 && keys.contains(&left) && keys.contains(&right)).then_some(BOTH_BUTTONS_ICON)?;
+    if st.logged_tokens.len() < 300 && !st.logged_tokens.iter().any(|t| t == token) {
+        st.logged_tokens.push(String::from(token));
+        log::line(format_args!("keycaps: token {token} in {} -> both mouse buttons, icon {icon}", st.state));
+    }
+    Some(icon)
+}
+
 /// The keycap icon for `action` in the current state (None: no key, or no keycap for it).
 fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
+    if icons::fishing_reel_hint(token) {
+        log_once("fishing reel hint", format_args!("keycaps: fishing reel {token} -> scroll icon {SCROLL_ICON}"));
+        return Some(SCROLL_ICON);
+    }
+
+    if (action == "GAME_MENU_ACCEPT" && truekeys_controls::runtime::picker_space_hint())
+        || confirm_uses_space(st, action)
+    {
+        return icons::space_keycap(&st.keycaps);
+    }
     let state = st.state;
     // A `layer:` section that is on (the radio menu's [radio]) decides first; a wheel notch there
     // shows the scroll wheel picture. Not cached: layers come and go.
@@ -382,6 +441,13 @@ fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
         } else {
             st.keycaps.iter().position(|&c| c == key).map(|i| icons::KEYCAP_BASE + i as u32)
         };
+    }
+    if let Some(icon) = combined_icon(st, token) {
+        return Some(icon);
+    }
+    let (tabs, accept) = truekeys_controls::runtime::shop_hints();
+    if let Some(key) = icons::shop_hint_key(action, tabs, accept) {
+        return st.keycaps.iter().position(|&c| c == key).map(|i| icons::KEYCAP_BASE + i as u32);
     }
     if let Some(&c) = st.caps.get(&(String::from(action), state)) {
         return c;
@@ -438,7 +504,7 @@ unsafe extern "system" fn icon_resolve(this: usize, token: *const u8, list: *mut
         keycap_for(st, &action, &text)
     };
     match cap {
-        Some(id) if r == 0 || count == 0 => {
+        Some(id) if r == 0 || count == 0 || (id == SCROLL_ICON && icons::fishing_reel_hint(&text)) => {
             list.write(id);
             count_at.write(1);
             kind_at.write(5);
@@ -479,6 +545,11 @@ unsafe extern "system" fn button_icon(input: u32, a: u8, b: u8) -> i32 {
     if st.url.is_none() {
         return id;
     }
+    if id == 30 && truekeys_controls::runtime::picker_space_hint() {
+        if let Some(keycap) = icons::picker_accept_keycap(&st.keycaps, id as u32) {
+            return keycap as i32;
+        }
+    }
     let Some(&(_, mut to)) = st.map.iter().find(|(from, _)| *from == id as u32) else { return id };
     let state = st.state;
     // The throttle key (W, whose wheel sets the level): "W + wheel" on the prompts built here (the
@@ -486,7 +557,6 @@ unsafe extern "system" fn button_icon(input: u32, a: u8, b: u8) -> i32 {
     let key = to.checked_sub(icons::KEYCAP_BASE).and_then(|i| st.keycaps.get(i as usize).copied());
     if key == Some(0x57) && icons::wheel_level_key(&st.cfg, state) == Some(0x57) {
         to = W_SCROLL_ICON;
-        truekeys_controls::runtime::note_rev_prompt();
     }
     drop(guard);
     // How often prompts are built here (once, or every frame while shown): the first calls, timed.
@@ -539,6 +609,7 @@ unsafe extern "system" fn icon_source(this: usize, name: *const u8, len: usize, 
         if st.url.is_none() {
             return n;
         }
+        refresh(st);
         keycap_for(st, &action, &text)
     };
     let Some(id) = cap else { return n };
@@ -576,6 +647,50 @@ unsafe fn swap_slot(base: usize, from: usize, to: usize) -> bool {
     true
 }
 
+fn refresh_confirmation_hint(widget: usize, token: &str, fingerprint: u64, now: u64) -> bool {
+    let name = token.trim_start_matches('~');
+    let name = &name[..name.find(['~', '|', ',']).unwrap_or(name.len())];
+    let action = match name {
+        "INPUT_FRONTEND_ACCEPT" | "INPUTHC_0xc7b5340a" => Some("FRONTEND_ACCEPT"),
+        "INPUT_FRONTEND_RDOWN" | "INPUTHC_0x5734a944" => Some("FRONTEND_RDOWN"),
+        "INPUT_GAME_MENU_ACCEPT" | "INPUTHC_0x43dbf61f" => Some("GAME_MENU_ACCEPT"),
+        "INPUT_MAP_MENU_ACCEPT" | "INPUTHC_0x8dddc16e" => Some("MAP_MENU_ACCEPT"),
+        "INPUT_FEED_MESSAGE_ACCEPT" | "INPUTHC_0x79767699" => Some("FEED_MESSAGE_ACCEPT"),
+        _ => None,
+    };
+    let use_space = if let Some(action) = action {
+        let Some(st) = STATE.try_lock() else { return false };
+        st.as_ref().is_some_and(|st| st.url.is_some() && confirm_uses_space(st, action))
+    } else {
+        false
+    };
+    let Some(mut seen) = CONFIRM_HINTS.try_lock() else { return false };
+    let last = CONFIRM_HINTS_LAST_ACTIVE.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1_000 {
+        seen.clear();
+    }
+    if use_space {
+        CONFIRM_HINTS_LAST_ACTIVE.store(now, Ordering::Relaxed);
+    }
+    let prior = seen.iter().position(|&(w, _)| w == widget);
+    match (prior, use_space) {
+        (Some(i), true) if seen[i].1 == fingerprint => return false,
+        (Some(i), true) => seen[i].1 = fingerprint,
+        (Some(i), false) => { seen.swap_remove(i); }
+        (None, false) => return false,
+        (None, true) => {
+            if seen.len() >= 32 {
+                seen.clear();
+            }
+            seen.push((widget, fingerprint));
+        }
+    }
+    if seen.is_empty() {
+        CONFIRM_HINTS_LAST_ACTIVE.store(0, Ordering::Relaxed);
+    }
+    true
+}
+
 unsafe extern "system" fn hint_pre_update(w: usize, b: usize) -> u64 {
     let base = game_base();
     let orig: unsafe extern "system" fn(usize, usize) -> u64 = core::mem::transmute(base + HINT_PRE_UPDATE as usize);
@@ -584,22 +699,23 @@ unsafe extern "system" fn hint_pre_update(w: usize, b: usize) -> u64 {
         return r;
     }
     // Widget: token C string at +0x160, flags +0x14C, icon count +0x1C8.
+    let flags = (w as *const u8).add(0x14C).cast::<u32>().read_unaligned();
+    let count = (w as *const u8).add(0x1C8).cast::<i32>().read_unaligned();
+    let now = win::now_ms();
+    let last = CONFIRM_HINTS_LAST_ACTIVE.load(Ordering::Relaxed);
+    let check_confirm = truekeys_controls::runtime::paused_hint_scan()
+        || (last != 0 && now.saturating_sub(last) < 1_000);
+    if flags & 0x600 != 0 || (!check_confirm && (count != 0 || flags & 2 != 0)) {
+        return r;
+    }
     let tok_p = (w as *const u8).add(0x160).cast::<usize>().read_unaligned();
     if tok_p < 0x10000 || truekeys_host::sys::query(tok_p).is_none_or(|q| !q.readable()) {
         return r;
     }
-    let flags = (w as *const u8).add(0x14C).cast::<u32>().read_unaligned();
-    let count = (w as *const u8).add(0x1C8).cast::<i32>().read_unaligned();
-    if count != 0 || flags & 0x602 != 0 {
-        return r;
-    }
     let tok = c_text(tok_p as *const u8, 96);
-    if !tok.trim_start_matches('~').starts_with("INPUT") {
-        return r;
-    }
     let th = tok.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3));
-    let now = win::now_ms();
-    let nudge = {
+    let confirm_refresh = check_confirm && refresh_confirmation_hint(w, &tok, th, now);
+    let nudge = confirm_refresh || count == 0 && flags & 2 == 0 && tok.trim_start_matches('~').starts_with("INPUT") && {
         let Some(mut seen) = HINTS.try_lock() else { return r };
         if seen.len() > 256 {
             seen.clear();
