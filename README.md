@@ -80,8 +80,9 @@ The runtime uses fixed code addresses of this build. The installer refuses any o
 ## What you need
 
 - Your own copy of the supported `game.exe`.
-- A host that runs it on PC, loads the DLLs the game ships beside its exe (larp, larp-amd and
-  whiplash do) and delivers raw mouse input (`WM_INPUT`) to the game's window.
+- A host that runs it on PC and loads the DLLs the game ships beside its exe (larp, larp-amd and
+  whiplash do). truekeys claims the process-wide raw mouse registration and receives `WM_INPUT`
+  through the game's window while it is active.
 
 Nothing about the host needs changing. While truekeys is on it ignores the controller input the
 host makes from your keyboard and mouse (`host_pad = ignore` in `truekeys.ini`), so keys only do
@@ -339,11 +340,14 @@ counts too.
 
 &nbsp;
 
-**Cause.** truekeys reads raw mouse input (`WM_INPUT`) from the game's window, and the host isn't
-delivering it. `truekeys-run<N>.log` then says *no WM_INPUT has reached the mod's window hook*.
+**Cause.** truekeys claims the process-wide mouse raw-input registration for the game's window.
+Hosts that keep raw input on a message-only `RIDEV_INPUTSINK` window can otherwise starve the
+plug-in; `truekeys-run<N>.log` reports whether the claim succeeded and whether `WM_INPUT` is
+reaching the window hook.
 
-**Fix.** Use the host's keyboard & mouse mode (larp-amd: the default, or `LARP_CONTROLS=mnk`; not
-`pad`), and click into the game window once so it captures the mouse.
+**Fix.** Click into the game window once so it captures the mouse, then check the log for
+`raw input target claimed by truekeys` and increasing `WM_INPUT` counts. If the target says
+`not claimed`, the host or Windows rejected the raw-input registration.
 
 </details>
 

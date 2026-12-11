@@ -1,9 +1,10 @@
 //! The mouse turns the camera through the game's own camera requests, not a pretend stick.
 //!
-//! **Movement in.** The host registers raw mouse input for the game's window. The plug-in's
-//! window subclass (also used for the wheel) sees the same `WM_INPUT` messages first and reads
-//! them with `GetRawInputData` (resolved from user32, or win32u). Only relative movement counts.
-//! The host must not also turn the mouse into a controller stick.
+//! **Movement in.** truekeys claims raw mouse input for the game's window. The plug-in's window
+//! subclass (also used for the wheel) sees `WM_INPUT` first and reads it with `GetRawInputData`
+//! (resolved from user32, or win32u). This also takes input back from hosts that register a
+//! message-only `RIDEV_INPUTSINK` window. Only relative movement counts. The host must not also
+//! turn the mouse into a controller stick.
 //!
 //! **Camera out.** The gameplay camera director's "relative heading / pitch" (camera vs. the
 //! player or vehicle it follows), radians, as the script commands for the gameplay camera's
@@ -58,6 +59,10 @@ pub static FAILED: AtomicI32 = AtomicI32::new(0);
 pub static LAST_FAIL: AtomicI32 = AtomicI32::new(0);
 pub static ABSOLUTE: AtomicI32 = AtomicI32::new(0);
 static GET_RAW: AtomicUsize = AtomicUsize::new(0);
+static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static RAW_CLAIM_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Whether truekeys successfully claimed raw mouse input for the game's window.
+pub static RAW_REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub const WM_INPUT: u32 = 0x00FF;
 const RID_INPUT: u32 = 0x1000_0003;
@@ -125,6 +130,27 @@ pub fn on_raw_input(lparam: isize) {
         }
     }
     RAW_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Claims the process-wide mouse raw-input registration for the game's window.
+///
+/// Some hosts use `RIDEV_INPUTSINK` on a message-only window. Windows keeps only one raw-input
+/// target per device in a process, so registering the game window here moves `WM_INPUT` back to
+/// the window subclass where truekeys can read it. The host's pad state remains ignored.
+pub fn register_raw_mouse(hwnd: host::os::Hwnd) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let now = host::sys::now_us();
+    let same = RAW_WINDOW.load(Ordering::Acquire) == hwnd as usize;
+    if same && now.saturating_sub(RAW_CLAIM_US.load(Ordering::Relaxed)) < 1_000_000 {
+        return RAW_REGISTERED.load(Ordering::Acquire);
+    }
+    let ok = host::os::register_raw_mouse(hwnd);
+    RAW_WINDOW.store(hwnd as usize, Ordering::Release);
+    RAW_CLAIM_US.store(now, Ordering::Release);
+    RAW_REGISTERED.store(ok, Ordering::Release);
+    ok
 }
 
 /// Mouse counts since the last call.
