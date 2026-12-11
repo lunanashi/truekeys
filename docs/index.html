@@ -203,14 +203,14 @@ S.foot = {
     Tab: ["Weapon wheel (hold)", "combat"], X: ["Holster", "combat"], CapsLock: ["Focus mode", "combat"],
     C: ["Look behind", "camera"], V: ["Camera view", "camera"], Z: ["Minimap (hold: nearby locations)", "camera"], B: ["Ping", "camera"],
     N: ["Phone (hold: Waink app)", "menu"], M: ["Map", "menu"], Esc: ["Pause", "menu"], P: ["Pause", "menu"],
-    Up: ["Answer phone / scope", "action"], Left: ["Switch shoulder", "camera"], Right: ["Quick use item", "action"], Down: ["Drop weapon", "combat"],
+    Up: ["Answer phone / scope", "action"], Left: ["Radio menu (hold)", "menu"], Right: ["Quick use item", "action"], Down: ["Drop weapon", "combat"],
     "1": ["Unarmed", "combat"], "2": ["Melee", "combat"], "3": ["Sidearm", "combat"], "4": ["Binoculars / flashlight / rod", "combat"],
     "5": ["Long gun", "combat"], "6": ["Other firearm / throwable", "combat"],
   },
   mouse: { lmb: ["Attack / punch", "combat"], rmb: ["Aim (hold)", "combat"], mmb: ["Look behind", "camera"], wheel: ["Previous / next weapon (no gadgets)", "combat"], move: ["Look around", "camera"] },
 };
 S.aim = {
-  name: "Aiming", note: "While the right mouse button is held on foot. Keys not listed act as on foot.",
+  name: "Aiming", note: "While the right mouse button is held on foot. Keys not listed act as on foot. At the pool table A / D turn the shot, left click pulls the cue back, and with E held the mouse moves the point the cue hits.",
   keys: {
     W: ["Move", "move"], A: ["Move", "move"], S: ["Move", "move"], D: ["Move", "move"],
     LShift: ["Steady aim", "combat"], X: ["Switch shoulder", "camera"], R: ["Reload", "combat"],
@@ -243,13 +243,13 @@ S.car = {
   mouse: { lmb: ["Shoot / E held: greet / radio menu: on-off", "combat"], rmb: ["Aim / E held: taunt / radio menu: hold + wheel = tabs", "combat"], mmb: ["Look behind", "camera"], wheel: ["Vehicle weapon / radio: station", "combat"], move: ["Look around", "camera"] },
 };
 S.radio = {
-  name: "Radio menu", note: "In a car: Q opens it and it stays open while you drive (WASD still steer); Q again or getting out closes it. The mouse works it, without shooting or aiming.",
+  name: "Radio menu", note: "In a car: Q opens it and it stays open while you drive (WASD still steer); Q again or getting out closes it. On foot: hold Left. The mouse works it, without shooting or aiming.",
   keys: {
-    Q: ["Close the radio menu", "menu"],
+    Q: ["Close the radio menu", "menu"], R: ["View episodes (On Demand)", "menu"],
     W: ["Drive", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
     Space: ["Handbrake", "vehicle"],
   },
-  mouse: { lmb: ["Radio on / off", "menu"], rmb: ["Hold + wheel: Vehicle / Radio / On Demand", "menu"], mmb: ["—", ""], wheel: ["Previous / next station", "menu"], move: ["Look around", "camera"] },
+  mouse: { lmb: ["Radio on / off", "menu"], rmb: ["Hold + wheel: Vehicle / Radio / On Demand", "menu"], mmb: ["—", ""], wheel: ["Previous / next station (episode list: up / down)", "menu"], move: ["Look around", "camera"] },
 };
 S.bicycle = {
   name: "Bicycle", note: "On top of the car layout.",
@@ -289,12 +289,12 @@ S.parachute = {
   mouse: { lmb: ["—", ""], rmb: ["—", ""], mmb: ["Look behind", "camera"], wheel: ["—", ""], move: ["Look around", "camera"] },
 };
 S.lockpick = {
-  name: "Lockpicking", note: "Slim jim and hotwire minigames: W A S D is the left stick, the mouse the right stick.",
+  name: "Lockpicking", note: "Slim jim and hotwire minigames: W A S D is the left stick, the mouse the right stick. Snap gun: the mouse is its stick, left click the trigger.",
   keys: {
     W: ["Left stick up", "move"], A: ["Left stick left", "move"], S: ["Left stick down", "move"], D: ["Left stick right", "move"],
     LShift: ["Left stick click", "action"], C: ["Right stick click", "action"], X: ["Abort", "menu"],
   },
-  mouse: { lmb: ["—", ""], rmb: ["—", ""], mmb: ["—", ""], wheel: ["—", ""], move: ["Right stick", "move"] },
+  mouse: { lmb: ["Snap gun: trigger", "action"], rmb: ["—", ""], mmb: ["—", ""], wheel: ["—", ""], move: ["Right stick / snap gun", "move"] },
 };
 S.menu = {
   name: "Menus & map", note: "Pause menu, settings, the map, shops and the phone. In menus the item under the mouse gets the focus and a click picks it. In Settings, click < or > to change a value (hold to repeat), drag along a 1-10 bar, or drag the scrollbar right of the list. On the map the mouse moves the cursor; a click sets a waypoint, hold the left button and drag to move the map with it; side buttons switch tabs.",

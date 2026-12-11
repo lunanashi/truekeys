@@ -147,7 +147,11 @@ these copies on Uninstall.
   safe drill, revving). **Tap Alt** to open the pressure meter, move the mouse up / down to set
   0-100%, and tap Alt again to close it; or hold Alt to adjust only while held. The level stays
   where you leave it. For gym reps: hold both mouse buttons to lift, tap Alt, move the mouse slowly
-  down to lower the weight, then back up for the next rep without letting go of the buttons. The key,
+  down to lower the weight, then back up for the next rep without letting go of the buttons. At the
+  safe drill, which wants a different pressure on each trigger, the meter opens by itself and splits in two:
+  hold both mouse buttons, move the mouse up / down for the left gauge and sideways for the right
+  one, as the pictures in the gauges show.
+  (Anywhere else, moving the mouse sideways with both buttons held splits it too.) The key,
   the mouse travel and the affected actions are `pressure_key`, `pressure_counts` and
   `pressure_actions`; `pressure_note = off` hides the reminder shown on loading in.
 - **Vehicles:** W accelerates at the trigger pressure, 100% unless changed: if a car crawls or
@@ -155,10 +159,14 @@ these copies on Uninstall.
   opens and closes the vehicle / radio menu, which the mouse works. Motorbike and bicycle lean still
   use the pad's left stick (`Num8` / `Num5`): the game leans only from the stick, a known gap.
 - **Minigames:** while a lockpick minigame is open (slim jim, hotwire) the mouse is the right
-  stick and W A S D the left one; a `[minigame]` section goes in front for other keys.
+  stick and W A S D the left one; a `[minigame]` section goes in front for other keys. The snap gun
+  has one stick, on the mouse: move it to find the direction the lock wants, left click pulls the
+  trigger. Guiding the camera cable at the safe: W / S push and pull, the mouse sideways bends it
+  (`wheel_sensitivity`).
 - **Menus with the mouse:** the item under the mouse gets the focus, a click picks it (only over
   an item), and the wheel moves up and down. On the map, a click sets a waypoint, a drag moves the
-  map, the middle button adds a marker and the side buttons switch tabs.
+  map, the middle button adds a marker and the side buttons switch tabs. The cursor stays in the
+  game's window while the game is in front; Alt+Tab lets it go (`confine_cursor`).
 - **Settings with the mouse:** click `<` or `>` on a row to change its value (hold to repeat),
   drag along a 1-10 bar to set it, and drag the scrollbar right of the list to scroll. These send
   the native Left / Right keys, so they work wherever the arrow keys do.
@@ -455,4 +463,6 @@ input), and one key per function. AI agents: [AGENTS.md](AGENTS.md).
 
 ## License
 
-MIT (see `LICENSE`) for everything except the third-party pictures listed in `THIRD-PARTY.md`.
+[GNU General Public License v3.0](LICENSE) for everything except the third-party content listed in
+[THIRD-PARTY.md](THIRD-PARTY.md). You can use, change and share truekeys, but if you pass on a copy or
+a changed version, it has to stay under the GPL, with its source available.

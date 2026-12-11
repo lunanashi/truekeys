@@ -159,28 +159,43 @@ fn find(state: usize) -> Option<(usize, f32, f32)> {
 
 // --- Trigger pressure ----------------------------------------------------------------------
 
-/// The trigger pressure meter's level (f32 bits, 0..1; 1 = full, nothing scaled).
-static PRESSURE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// The trigger pressure meter's levels (f32 bits, 0..1; 1 = full, nothing scaled): the left
+/// trigger's, the right one's (the same unless split, meter.rs), and the shared one for actions that
+/// are neither.
+static PRESSURE: [AtomicU32; 3] = [const { AtomicU32::new(0x3F80_0000) }; 3];
 /// The level one frame before: the game's "previous" value is scaled with it, so raising the meter
 /// from zero shows as a new press (previous 0, now not).
-static PRESSURE_PREV: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static PRESSURE_PREV: [AtomicU32; 3] = [const { AtomicU32::new(0x3F80_0000) }; 3];
 /// The action states (`action+0xD0`) whose analog value the meter scales, whatever pressed them
 /// (the mod or a native key). A press still counts as one, except at (about) zero: RELEASED_AT.
 static PRESSURE_STATES: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+/// Which of PRESSURE's levels each of those goes by.
+static PRESSURE_LEVELS: [AtomicUsize; 32] = [const { AtomicUsize::new(SHARED) }; 32];
 static PRESSURE_N: AtomicUsize = AtomicUsize::new(0);
+/// Any level below full, now or one frame before (the reads' quick way out otherwise).
+static PRESSURE_ON: AtomicU32 = AtomicU32::new(0);
+/// PRESSURE's shared level (0 and 1: the left and the right trigger's, as meter::side).
+pub const SHARED: usize = 2;
 
-/// The meter's level for this frame (called once per per-frame step).
-pub fn set_pressure(level: f32) {
-    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 };
-    PRESSURE_PREV.store(PRESSURE.swap(level.to_bits(), Ordering::Relaxed), Ordering::Relaxed);
+/// The meter's levels for this frame: left, right, shared (called once per per-frame step).
+pub fn set_pressure(levels: [f32; 3]) {
+    let mut on = false;
+    for (i, level) in levels.into_iter().enumerate() {
+        let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 1.0 };
+        let before = PRESSURE[i].swap(level.to_bits(), Ordering::Relaxed);
+        PRESSURE_PREV[i].store(before, Ordering::Relaxed);
+        on |= level < 1.0 || f32::from_bits(before) < 1.0;
+    }
+    PRESSURE_ON.store(u32::from(on), Ordering::Relaxed);
 }
 
-/// The states the meter scales from now on (at most 32).
-pub fn set_pressure_states(states: &[usize]) {
+/// The states the meter scales from now on (at most 32), each with its level (0, 1 or SHARED).
+pub fn set_pressure_states(states: &[(usize, usize)]) {
     let n = states.len().min(PRESSURE_STATES.len());
     PRESSURE_N.store(0, Ordering::Release);
-    for (slot, &s) in PRESSURE_STATES.iter().zip(states.iter().take(n)) {
-        slot.store(s, Ordering::Relaxed);
+    for (i, &(s, level)) in states.iter().take(n).enumerate() {
+        PRESSURE_STATES[i].store(s, Ordering::Relaxed);
+        PRESSURE_LEVELS[i].store(level.min(SHARED), Ordering::Relaxed);
     }
     PRESSURE_N.store(n, Ordering::Release);
 }
@@ -195,18 +210,17 @@ fn effective(bits: u32) -> f32 {
     if m <= RELEASED_AT { 0.0 } else { m }
 }
 
-/// The meter's (now, one frame before) levels if it scales `state` (and either isn't full).
+/// The meter's (now, one frame before) levels for `state` if it scales it (and either isn't full).
 #[inline]
 fn pressure_for(state: usize) -> Option<(f32, f32)> {
+    if PRESSURE_ON.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     let n = PRESSURE_N.load(Ordering::Acquire);
-    if n == 0 {
-        return None;
-    }
-    let (m, p) = (effective(PRESSURE.load(Ordering::Relaxed)), effective(PRESSURE_PREV.load(Ordering::Relaxed)));
-    if m >= 1.0 && p >= 1.0 {
-        return None;
-    }
-    PRESSURE_STATES[..n].iter().any(|s| s.load(Ordering::Relaxed) == state).then_some((m, p))
+    let i = PRESSURE_STATES[..n].iter().position(|s| s.load(Ordering::Relaxed) == state)?;
+    let level = PRESSURE_LEVELS[i].load(Ordering::Relaxed);
+    let (m, p) = (effective(PRESSURE[level].load(Ordering::Relaxed)), effective(PRESSURE_PREV[level].load(Ordering::Relaxed)));
+    (m < 1.0 || p < 1.0).then_some((m, p))
 }
 
 fn further(a: f32, b: f32) -> f32 {
@@ -397,6 +411,11 @@ pub mod learn {
     pub static READ_TRACKING: AtomicU32 = AtomicU32::new(0);
     pub const LOG_READS: u32 = 1;
     pub const FISHING_READS: u32 = 2;
+    pub const PRESSURE_READS: u32 = 4;
+    pub const CABLE_READS: u32 = 8;
+    pub const RADIO_READS: u32 = 16;
+    pub const POOL_READS: u32 = 32;
+    pub const PHONE_READS: u32 = 64;
 
     pub fn set_tracking(mask: u32, enabled: bool) {
         let current = READ_TRACKING.load(Ordering::Relaxed) & mask != 0;
@@ -410,14 +429,19 @@ pub mod learn {
     }
 
     pub fn read_recently(id: usize) -> bool {
+        read_within(id, 20)
+    }
+
+    /// Whether the game read the action in the last `frames` frames.
+    pub fn read_within(id: usize, frames: u32) -> bool {
         let at = READ[id].load(Ordering::Relaxed);
-        at != 0 && frame().wrapping_sub(at) <= 20
+        at != 0 && frame().wrapping_sub(at) <= frames
     }
 
     #[inline]
     pub fn read(state: usize, tracking: u32) {
         if let Some(id) = id_of(state) {
-            if tracking & LOG_READS != 0 || crate::fishing::watches_action(id) {
+            if tracking & LOG_READS != 0 || crate::fishing::watches_action(id) || crate::meter::watches_action(id) || crate::cable::watches_action(id) || crate::radiomenu::watches_action(id) || crate::pool::watches_action(id) || crate::phone_call::watches_action(id) {
                 READ[id].store(frame(), Ordering::Relaxed);
             }
         }
@@ -813,13 +837,25 @@ pub fn install_auto_center(base: usize, size: usize) -> Result<usize, String> {
 }
 
 // --- Minigame detection -----------------------------------------------------------------
-// The lockpick minigames (slim jim, hotwire) read the LOCKPICK_* stick actions; any read of one
-// of them stamps the frame, so the step knows a minigame is open (mouse = virtual right stick).
-pub static MINIGAME_STATES: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+// The lockpick minigames (slim jim, hotwire, snap gun) read the LOCKPICK_* / SNAPGUN_* stick
+// actions; any read of one of them stamps the frame, so the step knows a minigame is open (mouse = virtual right stick).
+pub static MINIGAME_STATES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 pub static MINIGAME_FRAME: AtomicU32 = AtomicU32::new(0);
+/// cable.rs: the state of the action it starts from, and the frame that was last read in.
+pub static CABLE_STATE: AtomicUsize = AtomicUsize::new(0);
+pub static CABLE_FRAME: AtomicU32 = AtomicU32::new(0);
+/// pool.rs: the same for the pool table's modes.
+pub static POOL_STATE: AtomicUsize = AtomicUsize::new(0);
+pub static POOL_FRAME: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
 fn minigame_seen(state: usize) {
+    if CABLE_STATE.load(Ordering::Relaxed) == state {
+        CABLE_FRAME.store(learn::frame(), Ordering::Relaxed);
+    }
+    if POOL_STATE.load(Ordering::Relaxed) == state {
+        POOL_FRAME.store(learn::frame(), Ordering::Relaxed);
+    }
     for s in &MINIGAME_STATES {
         if s.load(Ordering::Relaxed) == state {
             MINIGAME_FRAME.store(learn::frame(), Ordering::Relaxed);

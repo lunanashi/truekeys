@@ -143,6 +143,8 @@ pub struct Mouse {
     pub menu_click_on_item: bool,
     /// Menus: the Windows cursor shown and let move (hosts hide it and pin it for the mouse look).
     pub menu_cursor: bool,
+    /// The Windows cursor stays in the game's window while the game is in front (confine.rs).
+    pub confine_cursor: bool,
     /// The plug-in's own menu pointer (when the host hides the cursor): share of the window per
     /// mouse count, x 1920.
     pub menu_pointer_speed: f32,
@@ -168,6 +170,7 @@ impl Default for Mouse {
             menu_hover: true,
             menu_click_on_item: true,
             menu_cursor: true,
+            confine_cursor: true,
             menu_pointer_speed: 1.0,
             phone_navigation_sensitivity: 0.0,
             vehicle_auto_center: 1,
@@ -763,6 +766,7 @@ impl Config {
             "menu_hover" => m.menu_hover = flag()?,
             "menu_click_on_item" => m.menu_click_on_item = flag()?,
             "menu_cursor" => m.menu_cursor = flag()?,
+            "confine_cursor" => m.confine_cursor = flag()?,
             "menu_pointer_speed" => m.menu_pointer_speed = num(0.05, 10.0)?,
             "phone_navigation_sensitivity" => m.phone_navigation_sensitivity = num(0.0, 4.0)?,
             "zoom_scale" => m.zoom_scale = flag()?,
@@ -810,6 +814,40 @@ impl Config {
             at = self.sections[i].parent.as_deref().and_then(|p| self.index(p));
         }
         out
+    }
+
+    /// `chain` with the layers the held keys bring in front, and those layers' names (`on`: the
+    /// layers already in it). A held layer's own keys can bring further ones, as a toggled layer's
+    /// can (on foot: Left held = [radio], whose Mouse2 = layer:radio_tabs), so this looks again
+    /// until no key adds one.
+    pub fn with_held_layers(&self, mut chain: Vec<usize>, on: &[String], held: &[u16]) -> (Vec<usize>, Vec<String>) {
+        let mut names: Vec<String> = Vec::new();
+        loop {
+            let before = names.len();
+            for &c in held {
+                for t in self.lookup(&chain, c).unwrap_or_default() {
+                    if let (What::Layer(n), false) = (&t.what, t.toggle) {
+                        if !on.contains(n) && !names.contains(n) {
+                            names.push(n.clone());
+                        }
+                    }
+                }
+            }
+            if names.len() == before {
+                return (chain, names);
+            }
+            for n in &names[before..] {
+                chain = self.with_layer(chain, n);
+            }
+        }
+    }
+
+    /// The mouse button of `down` (held for the game now) that `key` would let go of by opening
+    /// [talk], whose clicks are the replies. Only that layer: the radio menu's Mouse2 is meant to
+    /// take over a button that is already held.
+    pub fn talk_takes(&self, chain: &[usize], key: u16, down: &[u16]) -> Option<u16> {
+        let opens = self.lookup(chain, key)?.iter().any(|t| !t.toggle && matches!(&t.what, What::Layer(n) if n == "talk"));
+        down.iter().copied().find(|&c| opens && c != key && is_mouse_button(c) && self.binds_in("talk", c))
     }
 
     /// `chain` with the [wheel] section in front (used while a key holds the pad's LB, the weapon
@@ -1038,6 +1076,62 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
+    fn talk_leaves_a_mouse_button_held_before_it() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let key = |n: &str| key_code(n).unwrap();
+        let (e, rmb) = (key("E"), key("Mouse2"));
+        // In a taxi: right mouse button (the driver's options), then E (skip the ride) (#43).
+        for state in ["passenger", "car"] {
+            let chain = c.chain(state, false);
+            assert_eq!(c.talk_takes(&chain, e, &[rmb]), Some(rmb));
+            // E first: the clicks after it are the replies.
+            assert_eq!(c.talk_takes(&chain, e, &[]), None);
+            assert_eq!(c.talk_takes(&chain, key("W"), &[rmb]), None);
+            assert_eq!(c.with_held_layers(chain, &[], &[e]).1, ["talk"]);
+        }
+        // G talks to the driver there, as on foot; H is the negative reply.
+        for (k, action) in [("G", "INTERACT_LOCKON_POS"), ("H", "INTERACT_LOCKON_NEG")] {
+            let targets = c.lookup(&c.chain("passenger", false), key(k)).unwrap();
+            assert!(targets.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)), "{k}");
+        }
+        // On foot: the radio menu still takes the aim button over, and E has no layer.
+        let foot = c.chain("foot", true);
+        assert_eq!(c.talk_takes(&foot, key("Left"), &[rmb]), None);
+        assert_eq!(c.talk_takes(&foot, e, &[rmb]), None);
+    }
+
+    #[test]
+    fn foot_radio_rail_with_the_aim_key_held() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let key = |n: &str| key_code(n).unwrap();
+        let what = |chain: &[usize], n: &str| -> Vec<What> {
+            c.lookup(chain, key(n)).unwrap_or_default().iter().map(|t| t.what.clone()).collect()
+        };
+        // Right click on foot is the aim key too; whichever order the keys come in.
+        for held in [[key("Left"), key("Mouse2")], [key("Mouse2"), key("Left")]] {
+            let (chain, names) = c.with_held_layers(c.chain("foot", true), &[], &held);
+            assert_eq!(names, ["radio", "radio_tabs"]);
+            assert!(what(&chain, "Left").contains(&What::Key(key("F15"))));
+            assert!(matches!(&what(&chain, "WheelUp")[0], What::Action(n, ..) if n == "HUD_QUICK_SELECT_STICK_UP"));
+        }
+        // Without it: the stations. Aiming alone: X switches shoulder and the wheel zooms.
+        let (chain, names) = c.with_held_layers(c.chain("foot", false), &[], &[key("Left")]);
+        assert_eq!(names, ["radio"]);
+        assert!(matches!(&what(&chain, "WheelUp")[0], What::Action(n, ..) if n == "HUD_QUICK_SELECT_AUDIO_SELECTION_PREV"));
+        let (chain, names) = c.with_held_layers(c.chain("foot", true), &[], &[key("Mouse2")]);
+        assert!(names.is_empty());
+        assert_eq!(what(&chain, "X"), [What::Key(key("F16"))]);
+        let shoulder: Vec<u16> = c.keybind.iter().filter(|(a, _)| a == "SWITCH_SHOULDER").map(|&(_, k)| k).collect();
+        assert_eq!(shoulder, [key("F16")]);
+        // The zoom only takes a native key: the wheel presses it, and no other key has it (#22).
+        for (wheel, spare, action) in [("WheelUp", "F17", "SNIPER_ZOOM_IN_SECONDARY"), ("WheelDown", "F18", "SNIPER_ZOOM_OUT_SECONDARY")] {
+            assert_eq!(what(&chain, wheel), [What::Key(key(spare))]);
+            let on: Vec<u16> = c.keybind.iter().filter(|(a, _)| a == action).map(|&(_, k)| k).collect();
+            assert_eq!(on, [key(spare)]);
+        }
+    }
+
+    #[test]
     fn toggle_and_layer_parse() {
         let (c, notes) = Config::parse("[car]\nQ = toggle:key:F15 toggle:layer:radio\n[radio : -]\nMouse1 = JUMP\n");
         assert!(notes.is_empty(), "{notes:?}");
@@ -1118,6 +1212,18 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
+    fn g_and_h_answer_with_or_without_aiming() {
+        // The safe's "retry?" prompt asks for the lock-on replies while nobody is aiming.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        for (key, action) in [("G", "INTERACT_LOCKON_POS"), ("H", "INTERACT_LOCKON_NEG")] {
+            for aiming in [false, true] {
+                let t = c.lookup(&c.chain("foot", aiming), key_code(key).unwrap()).expect("bound on foot");
+                assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, ..) if n == action)), "{key}, aiming: {aiming}");
+            }
+        }
+    }
+
+    #[test]
     fn vehicle_e_talks_and_g_honks() {
         // In vehicles E locks on to a person (natively) and, held, makes the mouse buttons the
         // replies; the horn is on G. One key each: the lock-on is off the Up arrow.
@@ -1151,6 +1257,36 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
             assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, _) if n == "MELEE_ATTACK_HOLD_ON")));
         }
         assert!(c.lookup(&c.chain("car", false), r).is_none());
+    }
+
+    #[test]
+    fn adjusting_the_cue_does_not_turn_the_shot() {
+        // [pool_cue] in front: WASD are named there with nothing to send, aiming (A / D) or not.
+        let (c, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        for aiming in [false, true] {
+            let chain = c.with_layer(c.chain("foot", aiming), "pool_cue");
+            for key in ["W", "A", "S", "D"] {
+                assert!(c.lookup(&chain, key_code(key).unwrap()).is_some_and(|t| t.is_empty()), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn placing_the_cue_ball_does_not_walk() {
+        // [pool_ball] in front, aiming or not: WASD send the ball's two axes and nothing else, both
+        // of them never 0 (the game moves the ball only then).
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        for aiming in [false, true] {
+            let chain = c.with_layer(c.chain("foot", aiming), "pool_ball");
+            for key in ["W", "A", "S", "D"] {
+                let t = c.lookup(&chain, key_code(key).unwrap()).expect("bound");
+                assert_eq!(t.len(), 2, "{key}");
+                for ball in ["ID_2FE", "ID_2FF"] {
+                    assert!(t.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == ball && *v != 0.0)), "{key}: {ball}");
+                }
+            }
+        }
     }
 
     #[test]

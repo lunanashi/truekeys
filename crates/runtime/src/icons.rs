@@ -205,12 +205,12 @@ pub fn key_for_action(cfg: &Config, state: &str, action: &str) -> Option<u16> {
         }
         best.map(|b| b.3)
     };
-    for chain in [plain.clone(), cfg.chain(state, true), cfg.with_wheel(plain.clone())] {
-        let keys = deciding(cfg, &chain);
-        if hit(&keys, &|w| matches!(w, What::Action(n, _, v) if n == action && *v < 0.0)).is_some() {
+    let chains = [plain.clone(), cfg.chain(state, true), cfg.with_wheel(plain)].map(|chain| deciding(cfg, &chain));
+    for keys in &chains {
+        if hit(keys, &|w| matches!(w, What::Action(n, _, v) if n == action && *v < 0.0)).is_some() {
             return None;
         }
-        if let Some(k) = hit(&keys, &|w| matches!(w, What::Action(n, _, v) if n == action && *v > 0.0)) {
+        if let Some(k) = hit(keys, &|w| matches!(w, What::Action(n, _, v) if n == action && *v > 0.0)) {
             return Some(k);
         }
     }
@@ -221,7 +221,22 @@ pub fn key_for_action(cfg: &Config, state: &str, action: &str) -> Option<u16> {
     if !spare(native) {
         return Some(native);
     }
-    hit(&deciding(cfg, &plain), &|w| matches!(w, What::Key(k) if *k == native))
+    chains.iter().find_map(|keys| hit(keys, &|w| matches!(w, What::Key(k) if *k == native)))
+}
+
+/// The two keys that move a signed axis in the active state, in negative/positive order.
+pub fn axis_keys(cfg: &Config, state: &str, action: &str) -> Option<[u16; 2]> {
+    let keys = deciding(cfg, &cfg.chain(state, false));
+    let find = |direction| {
+        keys.iter().find_map(|&(code, si, bi)| {
+            cfg.sections[si].binds[bi].1.iter().any(|target| {
+                matches!(&target.what, What::Action(name, _, value)
+                    if name == action && *value * direction > 0.0)
+            }).then_some(code)
+        })
+    };
+    let (left, right) = (find(-1.0)?, find(1.0)?);
+    (left != right).then_some([left, right])
 }
 
 /// The shop's own action labels follow the native keys routed by the controls.
@@ -302,6 +317,24 @@ pub fn icon_map(cfg: &Config, state: &str, keycaps: &[u16]) -> Vec<(u32, u32)> {
     out
 }
 
+/// One of the two script triggers (the safe drill's gauges, meter.rs).
+pub fn is_script_trigger(action: &str) -> bool {
+    matches!(action, "SCRIPT_LT" | "SCRIPT_RT")
+}
+
+/// The action whose key a pool prompt shows instead of `action`'s. The cue is pulled back with a
+/// button (MINIGAME_POOL_SET_POWER) or, on a pad, the left stick down too: ID_300 in the ring,
+/// MOVE_DOWN_ONLY in the help line. No key sends that one, so both show the button's key.
+pub fn pool_pull_action(action: &str, near_table: bool) -> Option<&'static str> {
+    (action == "ID_300" || (near_table && action == "MOVE_DOWN_ONLY")).then_some("MINIGAME_POOL_SET_POWER")
+}
+
+/// The two axes of the pool table's "adjust cue" (the mouse: pool.rs in the controls). Placing the
+/// ball is the same two, but its prompt asks for INPUTGROUP_MOVE.
+pub fn is_pool_cue_axis(action: &str) -> bool {
+    matches!(action, "ID_2FE" | "ID_2FF")
+}
+
 /// The fishing reel prompt names one or both of its right-stick axes.
 pub fn fishing_reel_hint(token: &str) -> bool {
     let is_axis = |name: &str| {
@@ -329,6 +362,33 @@ mod tests {
         assert_eq!(picker_accept_keycap(&[0x0D], 30), None);
     }
     use super::*;
+
+    #[test]
+    fn stash_axis_keys_follow_effective_bindings() {
+        const AXIS: &str = "GAME_MENU_LEFT_AXIS_X";
+        let (defaults, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(axis_keys(&defaults, "foot", AXIS), Some([0x41, 0x44]));
+        let (custom, _) = Config::parse(
+            "[foot]\nJ = GAME_MENU_LEFT_AXIS_X*-1\nL = GAME_MENU_LEFT_AXIS_X\n[menu : -]\nJ = GAME_MENU_LEFT_AXIS_X*-1\n",
+        );
+        assert_eq!(axis_keys(&custom, "foot", AXIS), Some([0x4A, 0x4C]));
+        assert_eq!(axis_keys(&custom, "menu", AXIS), None);
+    }
+
+    #[test]
+    fn pulling_the_cue_back_shows_the_button() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        for (asked, near) in [("ID_300", false), ("ID_300", true), ("MOVE_DOWN_ONLY", true)] {
+            let action = pool_pull_action(asked, near).expect("a pool prompt");
+            assert_eq!(key_for_action(&c, "foot", action), key_code("Mouse1"), "{asked}");
+        }
+        assert_eq!(pool_pull_action("MOVE_DOWN_ONLY", false), None);
+        assert_eq!(pool_pull_action("MOVE_UP_ONLY", true), None);
+        // Nothing sends ID_300: if a key ever does, its prompts should show that key.
+        assert_eq!(key_for_action_anywhere(&c, "ID_300"), None);
+        assert!(is_pool_cue_axis("ID_2FE") && is_pool_cue_axis("ID_2FF") && !is_pool_cue_axis("ID_300"));
+    }
 
     #[test]
     fn only_fishing_reel_axes_use_the_scroll_hint() {
@@ -378,6 +438,10 @@ mod tests {
         assert_eq!(a("foot", "HUD_QUICK_SELECT_NEXT_WHEEL"), key_code("Mouse2"));
         assert_eq!(a("foot", "HUD_QUICK_SELECT_QUICK_USE_SECONDARY"), key_code("F"));
         assert_eq!(a("foot", "PHONE"), key_code("N"));
+        // Through a spare key, pressed while aiming: the wheel zooms a scope, X switches shoulder.
+        assert_eq!(a("foot", "SNIPER_ZOOM_IN_SECONDARY"), key_code("WheelUp"));
+        assert_eq!(a("foot", "SNIPER_ZOOM_OUT_SECONDARY"), key_code("WheelDown"));
+        assert_eq!(a("foot", "SWITCH_SHOULDER"), key_code("X"));
         assert_eq!(a("foot", "MOVE_UD"), None);
         assert_eq!(a("foot", "NOT_AN_ACTION"), None);
         let caps = [key_code("Space").unwrap(), key_code("W").unwrap()];
