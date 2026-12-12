@@ -29,8 +29,9 @@ Native keyboard & mouse controls for one console build of a game that PC hosts c
 
 To update, run a newer installer and press **Update**: your `truekeys.ini` gets the new default
 bindings and keeps every line you changed, added or removed (the old file stays as
-`truekeys.ini.before-<n>`). **Uninstall** puts the game's files back as they were and leaves your
-`truekeys.ini`.
+`truekeys.ini.before-<n>`). **Uninstall** puts the game's files back as they were and removes
+every file truekeys made: the icon library, `truekeys.ini` and its backups, and the logs. Copy
+`truekeys.ini` somewhere else first if you want to keep your bindings.
 
 What it does in the game folder:
 
@@ -42,6 +43,28 @@ What it does in the game folder:
 - `truekeys.ini`: your bindings (new, or upgraded as above).
 
 Without a window: `truekeys-installer --install <game folder>` (also `--uninstall`, `--status`).
+
+### PengVIn
+
+[PengVIn](https://github.com/lobomfz/PengVIn) runs the game on Linux without Wine. The Linux
+installer sets truekeys up for it when you tick **I use PengVIn** (without a window:
+`--install <game folder> --pengvin`). It is off unless you pick it, and an update keeps your choice;
+untick it (`--no-pengvin`) to take it out again. That adds two things, and **Uninstall** takes both
+back:
+
+- `vcruntime140_1.dll` in the game folder: a second copy of truekeys, with the game's own file kept
+  as `vcruntime140_1_original.dll`. PengVIn serves the FidelityFX loader itself while its FSR 4 is
+  on and never loads the file; this one it always loads. On other hosts it only passes calls on.
+- `keyboard_mouse = false` under `[input]` and `key_prompts = false` under `[dev.rico]` in
+  `~/.config/PengVIn/config.toml`. PengVIn's own keyboard and mouse mode changes the same places in
+  the game's code, so only one of the two can be on. If it is on, truekeys stays off and says so in
+  `truekeys.log`. With another settings file (`--config`) or a profile that switches it on, set the
+  two lines there yourself.
+
+PengVIn sends no window messages, so truekeys reads the mouse from the display server (Wayland, or
+X11). PengVIn keeps the pointer hidden and locked to the window, so menus and the map show no
+arrow: the item under truekeys' own pointer lights up as you move. PengVIn's keys for letting go of
+the mouse, F2 and the key left of 1, still work.
 
 ### Antivirus warnings
 
@@ -96,6 +119,7 @@ from Linux [cargo-xwin](https://github.com/rust-cross/cargo-xwin).
 
 ```sh
 cargo build --release -p truekeys-runtime --features standin --target-dir target/standin   # the DLL the installer puts in
+cargo build --release -p truekeys-runtime --features pengvin --target-dir target/pengvin   # the one for PengVIn (Linux installer)
 python3 tools/build_icon_library.py                                                        # out/input_icons_truekeys.gfx
 cd installer
 cargo build --release --target x86_64-unknown-linux-gnu                                    # the Linux installer
@@ -106,7 +130,7 @@ python3 tools/package_release.py                                                
 
 The installers carry the icon library and the ini, and the Linux one the DLL too (the Windows one
 reads `truekeys.dll` from beside itself and checks its SHA-256), so build those first. Tests:
-`cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime`, in
+`cargo test --target x86_64-unknown-linux-gnu -p truekeys-host -p truekeys-controls -p truekeys-runtime`, in
 `installer/` `cargo test --target x86_64-unknown-linux-gnu`, and
 `python3 -m unittest discover -s patcher` (use your host triple). After a change to
 `config/truekeys.ini` is committed, run `tools/previous_defaults.py` so updates recognise the old default.
@@ -437,7 +461,10 @@ as `truekeys.ini.before-<n>`.
   `meter.rs`), the note in the game's help text box (`toast.rs`), and the action readers and pad
   writers (`hooks.rs`).
 - **Host layer** (`crates/host`): Windows plumbing without a C runtime: allocator, files, log,
-  checked call-site redirects.
+  checked call-site redirects. On PengVIn (`native.rs`; told by the missing Windows module list) the
+  functions come through the game's own `GetProcAddress`, the few it doesn't have are ours on the C
+  library in the process, and the mouse is read on PengVIn's own Wayland connection with an event
+  queue of ours, or from X11 raw events.
 - **Icon library** (`tools/build_icon_library.py`): written from scratch (SWF / Scaleform GFx
   tags, AVM2 bytecode) with the pictures in `assets/`; only the class names the game looks icons
   up by come from the game.
@@ -448,6 +475,7 @@ as `truekeys.ini.before-<n>`.
 crates/host       Windows plumbing (no_std)
 crates/controls   the controls
 crates/runtime    the runtime (keycaps, start-up); with --features standin, the DLL the installer puts in
+                  (--features pengvin: the one for PengVIn)
 installer/        the installer (Windows and Linux)
 patcher/          the older patcher, ini_upgrade.py (brings an old truekeys.ini up to date)
 tools/            build_icon_library.py, previous_defaults.py (config/previous from git), package_release.py

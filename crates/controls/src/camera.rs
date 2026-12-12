@@ -71,6 +71,9 @@ const MOUSE_MOVE_ABSOLUTE: u16 = 1;
 
 /// Finds `GetRawInputData`. Returns how (for the log).
 pub fn resolve_raw_input() -> &'static str {
+    if host::native::on() {
+        return "from the display server (native host)";
+    }
     // The real system modules already loaded in the process (the host's own user32), found
     // through the PEB; the game's own LoadLibrary may go through the host.
     let try_module = |dll: &str, name: &str| -> Option<usize> {
@@ -123,13 +126,39 @@ pub fn on_raw_input(lparam: isize) {
             return;
         }
         let (dx, dy) = (b.add(36).cast::<i32>().read_unaligned(), b.add(40).cast::<i32>().read_unaligned());
-        DX.fetch_add(dx, Ordering::Relaxed);
-        DY.fetch_add(dy, Ordering::Relaxed);
-        if dx != 0 || dy != 0 {
-            note_mouse_move();
-        }
+        add_counts(dx, dy);
     }
     RAW_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Mouse movement, in counts.
+pub fn add_counts(dx: i32, dy: i32) {
+    DX.fetch_add(dx, Ordering::Relaxed);
+    DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        note_mouse_move();
+    }
+}
+
+/// Claims the process-wide mouse raw-input registration for the game's window.
+///
+/// Some hosts use `RIDEV_INPUTSINK` on a message-only window. Windows keeps only one raw-input
+/// target per device in a process, so registering the game window here moves `WM_INPUT` back to
+/// the window subclass where truekeys can read it. The host's pad state remains ignored.
+pub fn register_raw_mouse(hwnd: host::os::Hwnd) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let now = host::sys::now_us();
+    let same = RAW_WINDOW.load(Ordering::Acquire) == hwnd as usize;
+    if same && now.saturating_sub(RAW_CLAIM_US.load(Ordering::Relaxed)) < 1_000_000 {
+        return RAW_REGISTERED.load(Ordering::Acquire);
+    }
+    let ok = host::os::register_raw_mouse(hwnd);
+    RAW_WINDOW.store(hwnd as usize, Ordering::Release);
+    RAW_CLAIM_US.store(now, Ordering::Release);
+    RAW_REGISTERED.store(ok, Ordering::Release);
+    ok
 }
 
 /// Claims the process-wide mouse raw-input registration for the game's window.

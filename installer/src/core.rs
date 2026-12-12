@@ -6,6 +6,10 @@
 //! game ships beside its exe, so the exe stays as it is (hosts that know builds by the exe's hash
 //! keep knowing it) and no host needs changing. The original DLL is kept under another name and
 //! does its work as before (the stand-in passes every call on to it).
+//!
+//! PengVIn (a native Linux host) doesn't load that DLL while its FSR 4 is on, so for it a second
+//! stand-in takes the place of `vcruntime140_1.dll`, and two of PengVIn's settings change
+//! (pengvin.rs).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::hash;
 use crate::ini;
 use crate::payload;
+use crate::pengvin;
 
 /// The supported build's exe (SHA-256).
 pub const GAME_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993";
@@ -20,6 +25,10 @@ pub const GAME_SHA256: &str = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f
 pub const LOADER: &str = "amd_fidelityfx_loader_xbox.dll";
 pub const LOADER_ORIGINAL: &str = "amd_fidelityfx_loader_xbox_original.dll";
 pub const LOADER_SHA256: &str = "431bdd2e26c0c8214fd7601140eb9fe6d8a249f5000539453a9a9b6a0b7c0ee8";
+/// The same for PengVIn.
+pub const RUNTIME: &str = "vcruntime140_1.dll";
+pub const RUNTIME_ORIGINAL: &str = "vcruntime140_1_original.dll";
+pub const RUNTIME_SHA256: &str = "0dbd6859f825ab8acab1fa25b6bd1a091d35ca2dbe3185c1187192f2d2ac8154";
 pub const LIBRARY: &str = "input_icons_truekeys.gfx";
 pub const INI: &str = "truekeys.ini";
 /// Something only the truekeys runtime has (its DLL entry's export name).
@@ -50,9 +59,14 @@ pub struct Status {
     pub loader: Loader,
     /// The game's own DLL kept under its other name.
     pub original_kept: bool,
-    pub ini: bool,
+    /// PengVIn's slot, and the game's own DLL of it kept under its other name.
+    pub runtime: Loader,
+    pub runtime_kept: bool,
     /// Exes an older truekeys (the patcher) made: no longer needed.
     pub patched_copies: Vec<PathBuf>,
+    /// Every other file truekeys puts in the folder (`truekeys*`, the icon library, temporary
+    /// files): the bindings and their backups, the logs, the dev tools' dumps.
+    pub files: Vec<PathBuf>,
 }
 
 impl Status {
@@ -63,17 +77,53 @@ impl Status {
     pub fn up_to_date(&self) -> bool {
         self.loader == Loader::Truekeys { current: true }
     }
+
+    /// Set up for PengVIn.
+    pub fn pengvin(&self) -> bool {
+        matches!(self.runtime, Loader::Truekeys { .. })
+    }
+
+    /// Anything of truekeys' here for Uninstall to take away or put back.
+    pub fn anything(&self) -> bool {
+        self.installed()
+            || self.pengvin()
+            || (self.loader == Loader::Missing && self.original_kept)
+            || (self.runtime == Loader::Missing && self.runtime_kept)
+            || !self.patched_copies.is_empty()
+            || !self.files.is_empty()
+    }
 }
 
-fn loader_kind(path: &Path) -> std::io::Result<Loader> {
+/// A file only truekeys makes: `truekeys.ini` (and its `.before-<n>` backups), `truekeys.log`,
+/// `truekeys-run<n>.log`, the dev tools' `truekeys-*.txt` / `.tsv` dumps, the icon library, and
+/// the temporary files of the installer (`*.truekeys-tmp`) and the runtime (`*.tmp` of those).
+fn truekeys_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("truekeys") || n.starts_with("input_icons_truekeys") || n.ends_with(".truekeys-tmp")
+}
+
+/// The DLL in a slot, against the game's own (`original`) and this installer's (`len`, `sha256`).
+fn loader_kind(path: &Path, original: &str, len: usize, sha256: &str) -> std::io::Result<Loader> {
     if !path.is_file() {
         return Ok(Loader::Missing);
     }
     let bytes = fs::read(path)?;
     if bytes.windows(MARK.len()).any(|w| w == MARK) {
-        return Ok(Loader::Truekeys { current: bytes.len() == payload::STANDIN_LEN && hash::bytes(&bytes)? == payload::STANDIN_SHA256 });
+        return Ok(Loader::Truekeys { current: bytes.len() == len && hash::bytes(&bytes)? == sha256 });
     }
-    Ok(if hash::bytes(&bytes)? == LOADER_SHA256 { Loader::Original } else { Loader::Unknown })
+    Ok(if hash::bytes(&bytes)? == original { Loader::Original } else { Loader::Unknown })
+}
+
+fn fidelityfx_slot(dir: &Path) -> std::io::Result<Loader> {
+    loader_kind(&dir.join(LOADER), LOADER_SHA256, payload::STANDIN_LEN, payload::STANDIN_SHA256)
+}
+
+fn runtime_slot(dir: &Path) -> std::io::Result<Loader> {
+    #[cfg(windows)]
+    let (len, sha256) = (0, ""); // Not in the Windows installer.
+    #[cfg(not(windows))]
+    let (len, sha256) = (payload::PENGVIN_LEN, payload::PENGVIN_SHA256);
+    loader_kind(&dir.join(RUNTIME), RUNTIME_SHA256, len, sha256)
 }
 
 /// Looks at `dir`: the game exe (by hash), the loader slot, what an older truekeys left.
@@ -83,6 +133,12 @@ pub fn inspect(dir: &Path) -> std::io::Result<Status> {
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
         .collect();
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && truekeys_file(&file_name(p)))
+        .collect();
+    files.sort();
     exes.sort();
     let patched_copies: Vec<PathBuf> = exes
         .iter()
@@ -99,11 +155,14 @@ pub fn inspect(dir: &Path) -> std::io::Result<Status> {
     }
     Ok(Status {
         game,
-        loader: loader_kind(&dir.join(LOADER))?,
+        loader: fidelityfx_slot(dir)?,
         original_kept: dir.join(LOADER_ORIGINAL).is_file()
             && sha256_file(&dir.join(LOADER_ORIGINAL)).is_ok_and(|h| h == LOADER_SHA256),
-        ini: dir.join(INI).is_file(),
+        runtime: runtime_slot(dir)?,
+        runtime_kept: dir.join(RUNTIME_ORIGINAL).is_file()
+            && sha256_file(&dir.join(RUNTIME_ORIGINAL)).is_ok_and(|h| h == RUNTIME_SHA256),
         patched_copies,
+        files,
     })
 }
 
@@ -124,8 +183,61 @@ fn backup_name(path: &Path) -> PathBuf {
         .expect("some n is free")
 }
 
-/// Installs (or updates) truekeys into `dir`. `log` gets a line per step.
-pub fn install(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
+/// Puts the stand-in for PengVIn in, and switches PengVIn's own keyboard mode off.
+#[cfg(not(windows))]
+fn install_pengvin(dir: &Path, st: &Status, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
+    let (slot, original) = (dir.join(RUNTIME), dir.join(RUNTIME_ORIGINAL));
+    let dll = payload::pengvin()?;
+    match st.runtime {
+        Loader::Original => {
+            fs::rename(&slot, &original).map_err(|e| format!("keeping the game's {RUNTIME}: {e}"))?;
+            log.push(format!("PengVIn: kept the game's {RUNTIME} as {RUNTIME_ORIGINAL}"));
+        }
+        Loader::Truekeys { .. } | Loader::Missing if st.runtime_kept => {}
+        _ => {
+            return Err(format!(
+                "PengVIn: the {RUNTIME} here isn't the game's own, so it was left alone and truekeys won't start on PengVIn (other hosts are fine). Restore the game's files (verify / reinstall) and install again"
+            ));
+        }
+    }
+    if let Err(e) = write_file(&slot, &dll) {
+        // Never leave the game without the DLL.
+        if !slot.exists() {
+            let _ = fs::rename(&original, &slot);
+        }
+        return Err(format!("writing truekeys for PengVIn: {e}"));
+    }
+    log.push(format!("PengVIn: truekeys is in ({RUNTIME})"));
+    match config {
+        Some(c) => pengvin::switch_off(c, log),
+        None => Err("PengVIn: no home folder to find its config.toml in; put keyboard_mouse = false under [input] there by hand".into()),
+    }
+}
+
+/// Takes the stand-in for PengVIn out again and puts PengVIn's settings back. If it was never put
+/// in here, PengVIn's settings aren't even read.
+fn uninstall_pengvin(dir: &Path, st: &Status, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
+    if !st.pengvin() && !st.runtime_kept {
+        return Ok(());
+    }
+    let (slot, original) = (dir.join(RUNTIME), dir.join(RUNTIME_ORIGINAL));
+    if st.pengvin() || (st.runtime == Loader::Missing && st.runtime_kept) {
+        if !st.runtime_kept {
+            return Err(format!(
+                "the game's own {RUNTIME} isn't here as {RUNTIME_ORIGINAL}; truekeys' stays so the game keeps a working file. Restore the game's files (verify / reinstall) instead"
+            ));
+        }
+        // Over ours in one step.
+        fs::rename(&original, &slot).map_err(|e| format!("putting the game's {RUNTIME} back: {e}"))?;
+        log.push(format!("PengVIn: removed truekeys; the game's {RUNTIME} is back"));
+    }
+    config.map_or(Ok(()), |c| pengvin::switch_back(c, log))
+}
+
+/// Installs (or updates) truekeys into `dir`; `on_pengvin`: for PengVIn too (`config`: its
+/// settings file), or not, and then that part is taken out if it was there; `None` leaves it as the
+/// folder has it. `log` gets a line per step.
+pub fn install(dir: &Path, on_pengvin: Option<bool>, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
     let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let st = inspect(dir).map_err(|e| err("reading the folder", e))?;
     let Some(game) = &st.game else {
@@ -196,47 +308,59 @@ pub fn install(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
             file_name(game)
         ));
     }
+    #[cfg(not(windows))]
+    if on_pengvin.unwrap_or(st.pengvin()) {
+        install_pengvin(dir, &st, config, log)?;
+    } else {
+        uninstall_pengvin(dir, &st, config, log)?;
+    }
+    #[cfg(windows)]
+    let _ = (on_pengvin, config);
     log.push(format!("done: start {} with your host as usual", file_name(game)));
     Ok(())
 }
 
-/// Removes truekeys from `dir`: the game's DLL back, the icon library and older patched copies
-/// gone; truekeys.ini stays (your bindings).
-pub fn uninstall(dir: &Path, log: &mut Vec<String>) -> Result<(), String> {
+/// Removes truekeys from `dir`: the game's DLLs back (and PengVIn's settings), and every file
+/// truekeys made gone: the icon library, truekeys.ini and its backups, the logs, dumps and older
+/// patched copies. Each step is tried even when one before it failed; the first failure is returned.
+pub fn uninstall(dir: &Path, config: Option<&Path>, log: &mut Vec<String>) -> Result<(), String> {
     let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let st = inspect(dir).map_err(|e| err("reading the folder", e))?;
+    let mut first: Option<String> = None;
+    let mut fail = |e: String, log: &mut Vec<String>| {
+        log.push(format!("failed: {e}"));
+        first.get_or_insert(e);
+    };
     let loader = dir.join(LOADER);
     let original = dir.join(LOADER_ORIGINAL);
     match st.loader {
-        Loader::Truekeys { .. } => {
-            if !st.original_kept {
-                return Err(format!(
-                    "the game's own {LOADER} isn't here as {LOADER_ORIGINAL}; truekeys stays so the game keeps a working file. Restore the game's files (verify / reinstall) instead"
-                ));
-            }
-            fs::remove_file(&loader).map_err(|e| err("removing truekeys", e))?;
-            fs::rename(&original, &loader).map_err(|e| err("putting the game's FidelityFX loader back", e))?;
-            log.push(format!("removed truekeys; the game's {LOADER} is back"));
-        }
-        Loader::Missing if st.original_kept => {
-            fs::rename(&original, &loader).map_err(|e| err("putting the game's FidelityFX loader back", e))?;
-            log.push(format!("the game's {LOADER} is back"));
-        }
+        Loader::Truekeys { .. } if !st.original_kept => fail(
+            format!(
+                "the game's own {LOADER} isn't here as {LOADER_ORIGINAL}; truekeys stays so the game keeps a working file. Restore the game's files (verify / reinstall) instead"
+            ),
+            log,
+        ),
+        // Over ours in one step.
+        Loader::Truekeys { .. } | Loader::Missing if st.original_kept => match fs::rename(&original, &loader) {
+            Ok(()) => log.push(format!("removed truekeys; the game's {LOADER} is back")),
+            Err(e) => fail(err("putting the game's FidelityFX loader back", e), log),
+        },
         _ => log.push("truekeys isn't installed here (the game's FidelityFX loader is as it was)".into()),
     }
-    let library = dir.join(LIBRARY);
-    if library.is_file() {
-        fs::remove_file(&library).map_err(|e| err("removing the icon library", e))?;
-        log.push(format!("removed {LIBRARY}"));
+    if let Err(e) = uninstall_pengvin(dir, &st, config, log) {
+        fail(e, log);
     }
-    for p in &st.patched_copies {
-        fs::remove_file(p).map_err(|e| err("removing an older patched copy", e))?;
-        log.push(format!("removed {} (an older truekeys install)", file_name(p)));
+    for p in st.patched_copies.iter().chain(&st.files) {
+        match fs::remove_file(p) {
+            Ok(()) if st.patched_copies.contains(p) => log.push(format!("removed {} (an older truekeys install)", file_name(p))),
+            Ok(()) => log.push(format!("removed {}", file_name(p))),
+            Err(e) => fail(
+                err(&format!("removing {} (is the game still running?)", file_name(p)), e),
+                log,
+            ),
+        }
     }
-    if st.ini {
-        log.push(format!("{INI} stays (your bindings); delete it by hand if you like"));
-    }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 pub fn file_name(p: &Path) -> String {
@@ -270,7 +394,7 @@ mod tests {
         let d = folder("nogame");
         fs::write(d.join("other.exe"), b"not the game").unwrap();
         let mut log = Vec::new();
-        assert!(install(&d, &mut log).unwrap_err().contains("no supported game"));
+        assert!(install(&d, None, None, &mut log).unwrap_err().contains("no supported game"));
         assert!(!d.join(LOADER).exists());
         fs::remove_dir_all(&d).unwrap();
     }
@@ -278,20 +402,20 @@ mod tests {
     #[test]
     fn loader_kinds() {
         let d = folder("kinds");
-        assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Missing);
+        assert_eq!(fidelityfx_slot(&d).unwrap(), Loader::Missing);
         fs::write(d.join(LOADER), payload::standin().unwrap()).unwrap();
-        assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: true });
+        assert_eq!(fidelityfx_slot(&d).unwrap(), Loader::Truekeys { current: true });
         let mut old = payload::standin().unwrap().to_vec();
         old.push(0);
         fs::write(d.join(LOADER), &old).unwrap();
-        assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Truekeys { current: false });
+        assert_eq!(fidelityfx_slot(&d).unwrap(), Loader::Truekeys { current: false });
         fs::write(d.join(LOADER), b"someone else's").unwrap();
-        assert_eq!(loader_kind(&d.join(LOADER)).unwrap(), Loader::Unknown);
+        assert_eq!(fidelityfx_slot(&d).unwrap(), Loader::Unknown);
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn uninstall_puts_the_original_back_and_keeps_the_ini() {
+    fn uninstall_refuses_without_the_original() {
         let d = folder("uninstall");
         fs::write(d.join(LOADER), payload::standin().unwrap()).unwrap();
         fs::write(d.join(LIBRARY), b"icons").unwrap();
@@ -300,8 +424,86 @@ mod tests {
         // A stand-in "original" won't hash as the game's; uninstall refuses then.
         fs::write(d.join(LOADER_ORIGINAL), b"not the game's dll").unwrap();
         let mut log = Vec::new();
-        assert!(uninstall(&d, &mut log).is_err());
+        assert!(uninstall(&d, None, &mut log).is_err());
         assert!(d.join(LOADER).exists(), "truekeys stays when the original is not the game's");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn uninstall_leaves_nothing_of_truekeys() {
+        let d = folder("uninstall-all");
+        let ours = [
+            LIBRARY,
+            INI,
+            "truekeys.ini.before-1",
+            "truekeys.ini.before-2",
+            "truekeys.log",
+            "truekeys-run1.log",
+            "truekeys-run12.log",
+            "truekeys-dump-3.txt",
+            "truekeys-names-3.txt",
+            "truekeys-timeline-1.txt",
+            "truekeys-menu-tree-2.txt",
+            "truekeys-bindings-dump.tsv",
+            "truekeys.log.tmp",
+            "TrueKeys.INI",
+            "input_icons_truekeys.truekeys-tmp",
+            "amd_fidelityfx_loader_xbox.truekeys-tmp",
+            "game_truekeys.exe",
+        ];
+        let theirs = ["game.exe", "input_icons.gfx", "settings.ini", "game.log", "amd_fidelityfx_loader_xbox.dll", "vcruntime140_1.dll"];
+        for f in ours.iter().chain(&theirs) {
+            fs::write(d.join(f), b"x").unwrap();
+        }
+        let st = inspect(&d).unwrap();
+        assert!(st.anything());
+        let mut log = Vec::new();
+        // The DLL slots hold someone else's files here, so those are left; every file of ours goes.
+        uninstall(&d, None, &mut log).unwrap();
+        for f in ours {
+            assert!(!d.join(f).exists(), "{f} left behind");
+        }
+        for f in theirs {
+            assert!(d.join(f).exists(), "{f} removed");
+        }
+        assert!(!inspect(&d).unwrap().anything());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The game's own file isn't at hand in tests: the slot's state is given instead.
+    #[cfg(not(windows))]
+    #[test]
+    fn pengvin_in_and_out() {
+        let d = folder("pengvin-slot");
+        let config = d.join("config/config.toml");
+        let (slot, kept) = (d.join(RUNTIME), d.join(RUNTIME_ORIGINAL));
+        let state = |runtime, runtime_kept| Status { game: None, loader: Loader::Missing, original_kept: false, runtime, runtime_kept, patched_copies: vec![], files: vec![] };
+        let mut log = Vec::new();
+        // Another file in the slot: left alone, and PengVIn's settings too.
+        fs::write(&slot, b"the game's own").unwrap();
+        assert_eq!(runtime_slot(&d).unwrap(), Loader::Unknown);
+        assert!(install_pengvin(&d, &state(Loader::Unknown, false), Some(&config), &mut log).is_err());
+        assert!(fs::read(&slot).unwrap() == b"the game's own" && !config.exists());
+        install_pengvin(&d, &state(Loader::Original, false), Some(&config), &mut log).unwrap();
+        assert_eq!(runtime_slot(&d).unwrap(), Loader::Truekeys { current: true });
+        assert_eq!(fs::read(&kept).unwrap(), b"the game's own");
+        assert!(fs::read_to_string(&config).unwrap().contains("keyboard_mouse = false"));
+        // Again (an update): the kept file stays the game's.
+        install_pengvin(&d, &state(Loader::Truekeys { current: false }, true), Some(&config), &mut log).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"the game's own");
+        uninstall_pengvin(&d, &state(Loader::Truekeys { current: true }, true), Some(&config), &mut log).unwrap();
+        assert_eq!(fs::read(&slot).unwrap(), b"the game's own");
+        assert!(!kept.exists());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "");
+        // Never set up here: PengVIn's settings stay as they are.
+        let set = pengvin::set("").unwrap();
+        fs::write(&config, &set).unwrap();
+        uninstall_pengvin(&d, &state(Loader::Original, false), Some(&config), &mut log).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), set);
+        // The two stand-ins aren't mixed up.
+        let dll = payload::pengvin().unwrap();
+        assert!(dll.windows(RUNTIME_ORIGINAL.len()).any(|w| w == RUNTIME_ORIGINAL.as_bytes()));
+        assert!(payload::standin().unwrap().windows(LOADER_ORIGINAL.len()).any(|w| w == LOADER_ORIGINAL.as_bytes()));
         fs::remove_dir_all(&d).unwrap();
     }
 
