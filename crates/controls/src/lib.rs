@@ -202,9 +202,56 @@ mod game {
         mappings_in(base, hooks::PAD_ONE, id)
     }
 
+    unsafe fn mapping_sources(base: usize, id: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        for m in mappings(base, id) {
+            let list = ((m + 0x10) as *const usize).read_unaligned();
+            if !ptr_ok(list) {
+                continue;
+            }
+            let count = ((list + 4) as *const u32).read_unaligned() as usize;
+            let entries = ((list + 8) as *const usize).read_unaligned();
+            if count == 0 || count > 8 || !ptr_ok(entries) {
+                continue;
+            }
+            for i in 0..count {
+                out.push(((entries + 12 * i) as *const u32).read_unaligned());
+            }
+        }
+        out
+    }
+
     fn action_active(base: usize, id: usize) -> bool {
         // SAFETY: the title is mapped and mappings() validates the current list.
         unsafe { mappings(base, id) }.into_iter().any(|mapping| crate::peek::r8(mapping + 0x41) == 1)
+    }
+
+    fn menu_input_diagnostic(base: usize, k: &Controls) -> String {
+        const ACTIONS: [(usize, &str); 7] = [
+            (0x18C, "FRONTEND_ACCEPT"),
+            (0x1A9, "GAME_MENU_ACCEPT"),
+            (0x1AB, "GAME_MENU_OPTION"),
+            (0x1AC, "GAME_MENU_EXTRA_OPTION"),
+            (0x25D, "SHOP_BUY"),
+            (0x25E, "SHOP_SELL"),
+            (0x25F, "SHOP_SPECIAL"),
+        ];
+        let key = |name: &str| {
+            k.cfg
+                .keybind
+                .iter()
+                .find(|(action, _)| action == name)
+                .map(|(_, code)| config::key_name(*code))
+                .unwrap_or_else(|| String::from("-"))
+        };
+        let mut out = String::new();
+        for (id, name) in ACTIONS {
+            let active = action_active(base, id);
+            let sources = unsafe { mapping_sources(base, id) };
+            let configured = key(name);
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" {name}{{active={active},key={configured},src={sources:x?}}}"));
+        }
+        out
     }
 
     const ATM_CONFIRM: (usize, u16, u16) = (0x1A9, 0x0D, 0x20); // GAME_MENU_ACCEPT, Enter -> Space
@@ -492,6 +539,8 @@ mod game {
         menu_confirm: crate::menu_confirm::MenuConfirm,
         menu_on: bool,
         menu_dumps: u32,
+        /// Last compact UI/action diagnostic, so menu state changes are logged once.
+        menu_diag_last: String,
         phone_on: bool,
         /// The phone shows and no call is on: the mouse is the phone's.
         phone_browsed: bool,
@@ -1058,11 +1107,19 @@ mod game {
             }
         }
         k.dev.write_watch = k.cfg.write_watch;
+        let base_now = host::hooks::game_base();
         let dumps = crate::menu::dumps();
         if dumps != k.menu_dumps {
             let l = alloc::format!("MENU focus trees written: truekeys-menu-tree-{}..{dumps}.txt", k.menu_dumps + 1);
             k.log.line(&l);
             k.menu_dumps = dumps;
+        }
+        let menu_shape = crate::menu::diagnostic(base_now);
+        let menu_shape = menu_shape.as_deref().unwrap_or("none");
+        let menu_diag = alloc::format!("{menu_shape}{}", menu_input_diagnostic(base_now, k));
+        if menu_diag != k.menu_diag_last {
+            k.log.line(&alloc::format!("MENU DIAG{menu_diag}"));
+            k.menu_diag_last = menu_diag;
         }
         // `log_reads`: which actions the game starts / stops reading (twice a second).
         hooks::learn::set_tracking(hooks::learn::LOG_READS, k.cfg.log_reads);
@@ -1106,7 +1163,6 @@ mod game {
         // own input update drives it. The original is put back when the line goes away or the
         // mod unloads.
         let want: Vec<(usize, u32)> = k.cfg.rebind.iter().filter_map(|(n, v)| k.action_id(n).map(|id| (id, *v))).collect();
-        let base_now = host::hooks::game_base();
         // Undo rebinds no longer wanted.
         let stale: Vec<usize> = k.rebound.keys().copied().filter(|id| !want.iter().any(|(w, _)| w == id)).collect();
         for id in stale {
@@ -3535,6 +3591,7 @@ mod game {
                 menu_confirm: crate::menu_confirm::MenuConfirm::default(),
                 menu_on: false,
                 menu_dumps: 0,
+                menu_diag_last: String::new(),
                 phone_on: false,
                 phone_browsed: false,
                 phone_call: Default::default(),

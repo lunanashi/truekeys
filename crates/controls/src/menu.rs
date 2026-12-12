@@ -24,6 +24,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::peek::{obj, ptr, r16, r32, r64, r8, rel as h_rel};
@@ -1327,4 +1328,93 @@ fn hud_visible(base: usize, hash: u32) -> bool {
 
 pub fn shop_open(base: usize) -> bool {
     hud_visible(base, HUD_SHOP)
+}
+
+/// A compact, allocation-stable description of the live UI tree.
+///
+/// The full focus-tree dump is useful after the fact, but its object addresses and bounds make
+/// it awkward to compare two recordings. This description deliberately keeps only relative
+/// vtables, tree shape, list/current-item fields and focus flags. It is for diagnostics only; it
+/// does not classify a screen as a wardrobe or shop by itself.
+pub fn diagnostic(base: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut systems = 0usize;
+    for (i, slot) in SYSTEMS.iter().enumerate() {
+        let ui = slot.load(Ordering::Relaxed);
+        if !ptr(ui) || r64(ui) != base + UI_VTABLE {
+            continue;
+        }
+        let entries = stack(ui);
+        if entries.is_empty() {
+            continue;
+        }
+        systems += 1;
+        let _ = write!(out, " ui{i}:{}:", entries.len());
+        for (screen, &(count, screens)) in entries.iter().enumerate() {
+            let _ = write!(out, " s{screen}n{count}");
+            for s in 0..count {
+                let wrapper = r64(screens + 8 * s);
+                if !ptr(wrapper) {
+                    continue;
+                }
+                let kind = r8(wrapper + 8);
+                let node = r64(wrapper);
+                let vt = if obj(base, node) { h_rel(base, r64(node)) } else { String::from("0") };
+                let root = if obj(base, node) { widget_of(r64(node + 0x30)).unwrap_or(0) } else { 0 };
+                let root_vt = if obj(base, root) { h_rel(base, r64(root)) } else { String::from("0") };
+                let _ = write!(out, " k{kind}v{vt}r{root_vt}");
+                mix(&mut hash, kind as u64);
+                mix_text(&mut hash, &vt);
+                mix_text(&mut hash, &root_vt);
+                if obj(base, node) {
+                    let mut nodes = 0usize;
+                    let mut focused = 0usize;
+                    diagnostic_node(base, node, kind == 1, 0, &mut hash, &mut nodes, &mut focused);
+                    let _ = write!(out, " n{nodes}f{focused}");
+                }
+            }
+        }
+    }
+    (systems != 0).then(|| alloc::format!("sig={hash:016x}{out}"))
+}
+
+fn mix(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x1000_0000_01b3);
+}
+
+fn mix_text(hash: &mut u64, text: &str) {
+    for byte in text.bytes() {
+        mix(hash, u64::from(byte));
+    }
+}
+
+fn diagnostic_node(base: usize, node: usize, mgr: bool, depth: usize, hash: &mut u64, nodes: &mut usize, focused: &mut usize) {
+    if depth > 8 || !obj(base, node) {
+        return;
+    }
+    *nodes += 1;
+    if focus_active(node) {
+        *focused += 1;
+    }
+    let (kids_at, count_at, list_at, _) = layout(mgr);
+    let count = r16(node + count_at) as usize;
+    let list = r32(node + list_at);
+    let current = if mgr { r32(node + 0x190) } else { r32(node + 0x19C) };
+    let vt = h_rel(base, r64(node));
+    mix_text(hash, &vt);
+    mix(hash, count as u64);
+    mix(hash, list as u64);
+    mix(hash, current as u64);
+    if count == 0 || count > 256 {
+        return;
+    }
+    let kids = r64(node + kids_at);
+    if !ptr(kids) {
+        return;
+    }
+    for i in 0..count {
+        diagnostic_node(base, r64(kids + 8 * i), mgr, depth + 1, hash, nodes, focused);
+    }
 }
